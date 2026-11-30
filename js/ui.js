@@ -1966,7 +1966,8 @@ async function deleteFromCustomForm() {
     }
     cfState.confirmDelete = false;
     document.getElementById('btnCfDelete').textContent = 'Delete';
-    if (res.reason === 'has_sets') showCfMsg('Has ' + res.count + ' logged set' + (res.count === 1 ? '' : 's') + ' — can’t delete.');
+    if (res.reason === 'in_session') showCfMsg('It’s in today’s session — remove it there first.');
+    else if (res.reason === 'has_sets') showCfMsg('Has ' + res.count + ' logged set' + (res.count === 1 ? '' : 's') + ' — can’t delete.');
     else if (res.reason === 'referenced') showCfMsg('Used in ' + res.refs.map(function(r) { return r.title; }).join(', ') + ' — remove it there first.');
     else showCfMsg("Couldn't delete: " + (res.error || res.reason));
   } finally {

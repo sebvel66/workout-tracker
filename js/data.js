@@ -583,10 +583,10 @@ async function createCustomExercise(fields, opts) {
 
 // Plans (active, inactive, templates) with at least one entry that resolves
 // to `row`. Returns [{ plan, count }] with the full plan row (incl. data).
-async function scanExerciseRefs(row) {
+async function scanExerciseRefs(row, matchesFn) {
   var res = await sb.from('plans').select('id, title, template_name, is_active, is_template, data');
   if (res.error) throw res.error;
-  var matches = function(n) { return resolveLibraryRow(n) === row; };
+  var matches = matchesFn || function(n) { return resolveLibraryRow(n) === row; };
   var out = [];
   (res.data || []).forEach(function(p) {
     var copy = JSON.parse(JSON.stringify(p.data || {}));
@@ -622,6 +622,14 @@ async function countLoggedSets(exerciseId) {
 // in-progress session still resolves.
 // Returns { ok:true, row, rewrote, activeRewritten } | { ok:false, duplicate }
 // | { ok:false, error }.
+//
+// If a rename lands but some plan writes fail, the id stays in
+// pendingRenameRewrites so the next save of this exercise (the "Try saving
+// again" path, where the name no longer differs) finishes the rewrite instead
+// of silently skipping it. The old name still resolves in-session, so the
+// stale entries are found by "resolves to this row but isn't the new name".
+var pendingRenameRewrites = {};   // exerciseId -> true
+
 async function updateCustomExercise(id, fields, opts) {
   opts = opts || {};
   var old = exerciseLibraryById[id];
@@ -637,7 +645,11 @@ async function updateCustomExercise(id, fields, opts) {
     if (c.kind === 'similar' && !opts.allowSimilar) return { ok: false, duplicate: { kind: 'similar', row: c.row } };
   }
   try {
-    var refs = renamed ? await scanExerciseRefs(old) : [];
+    var pending = !renamed && pendingRenameRewrites[id] === true;
+    var matches = renamed
+      ? function(n) { return exerciseLibraryById[id] && resolveLibraryRow(n) === exerciseLibraryById[id]; }
+      : function(n) { return normName(n) !== newName && resolveLibraryRow(n) === exerciseLibraryById[id]; };
+    var refs = (renamed || pending) ? await scanExerciseRefs(old, matches) : [];
     var patch = exerciseTaxonomy(fields);
     if (renamed) patch.name = newName;
     var res = await sb.from('exercises').update(patch).eq('id', id).eq('user_id', userId).select().single();
@@ -646,8 +658,8 @@ async function updateCustomExercise(id, fields, opts) {
     // session state) sees the new values; then index the new name.
     addToExerciseLibrary(res.data);
     var rewrote = 0, activeRewritten = false, failures = [];
-    if (renamed) {
-      var matches = function(n) { return exerciseLibraryById[id] && resolveLibraryRow(n) === exerciseLibraryById[id]; };
+    if (renamed || pending) {
+      pendingRenameRewrites[id] = true;
       for (var i = 0; i < refs.length; i++) {
         var p = refs[i].plan;
         rewritePlanExerciseNames(p.data, matches, newName);
@@ -660,6 +672,7 @@ async function updateCustomExercise(id, fields, opts) {
         }
       }
       if (activeRewritten) saveHydrationSnapshot();
+      if (!failures.length) delete pendingRenameRewrites[id];
     }
     if (failures.length) {
       return { ok: false, error: 'Renamed, but couldn’t update: ' + failures.join(', ') + '. Try saving again.' };
@@ -673,10 +686,26 @@ async function updateCustomExercise(id, fields, opts) {
 // Delete a custom exercise only when nothing depends on it: no logged sets
 // (sets.exercise_id has no ON DELETE) and no plan/template entry resolving
 // to it (logging that plan would recreate a bare row).
-// Returns { ok:true } | { ok:false, reason:'seed'|'has_sets'|'referenced', count?, refs? }
+// Also blocked while today's live session holds it (an ad-hoc card or a
+// plan-day extra) — deleting would leave that card pointing at a missing id
+// and the next set save would fail the FK.
+// Returns { ok:true } | { ok:false, reason:'seed'|'in_session'|'has_sets'|'referenced', count?, refs? }
 // | { ok:false, error }.
+function exerciseInLiveSession(exerciseId) {
+  var states = (todayAdHocs || []).slice();
+  Object.keys(todayPlanStates || {}).forEach(function(k) { states.push(todayPlanStates[k]); });
+  for (var i = 0; i < states.length; i++) {
+    var exs = (states[i] && states[i].exercises) || {};
+    for (var key in exs) {
+      if (exs[key] && exs[key].exerciseId === exerciseId) return true;
+    }
+  }
+  return false;
+}
+
 async function deleteCustomExercise(row) {
   if (!row || row.user_id == null) return { ok: false, reason: 'seed' };
+  if (exerciseInLiveSession(row.id)) return { ok: false, reason: 'in_session' };
   try {
     var n = await countLoggedSets(row.id);
     if (n > 0) return { ok: false, reason: 'has_sets', count: n };

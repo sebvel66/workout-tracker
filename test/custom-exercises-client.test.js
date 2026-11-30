@@ -191,7 +191,35 @@ await test('seed rows cannot be edited', async () => {
   assert.strictEqual(r.ok, false);
 });
 
+await test('retry after a partly-failed rename rewrites the plans that failed', async () => {
+  const { db, ctx } = await fresh({ plans: PLANS(), failUpdateOn: 'T1' });
+  const fields = F({ name: 'Landmine Shoulder Press', muscle_group: 'shoulders', movement_pattern: 'vertical press', secondary_muscles: [] });
+  const r1 = await ctx.updateCustomExercise('C1', fields);
+  assert.strictEqual(r1.ok, false);
+  assert.match(r1.error, /Upper/);
+  assert.strictEqual(db.plans.find((p) => p.id === 'T1').data.days[0].exercises[0].exercises[0].name, 'landmine press');
+  db.failUpdateOn = null;
+  const r2 = await ctx.updateCustomExercise('C1', fields);
+  assert.strictEqual(r2.ok, true, r2.error);
+  assert.strictEqual(db.plans.find((p) => p.id === 'T1').data.days[0].exercises[0].exercises[0].name, 'landmine shoulder press');
+  assert.strictEqual(db.plans.find((p) => p.id === 'T1').data.days[0].exercises[0].exercises[1].name, 'squat');
+});
+
 console.log('\ndeleteCustomExercise');
+await test('blocked when it is in today\'s live session (no sets saved yet)', async () => {
+  const { db, ctx, run } = await fresh();
+  run('todayAdHocs = [{ isAdHoc: true, exercises: { ex_0: { exerciseId: "C1", sets: [] } } }];');
+  const r = await ctx.deleteCustomExercise(run('exerciseLibraryById.C1'));
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.reason, 'in_session');
+  assert.ok(db.exercises.some((x) => x.id === 'C1'));
+});
+await test('blocked when it is an extra on a plan-day session', async () => {
+  const { ctx, run } = await fresh();
+  run('todayPlanStates = { 0: { exercises: { x_0: { isExtra: true, exerciseId: "C1", sets: [] } } } };');
+  const r = await ctx.deleteCustomExercise(run('exerciseLibraryById.C1'));
+  assert.strictEqual(r.reason, 'in_session');
+});
 await test('blocked when it has logged sets', async () => {
   const { db, ctx, run } = await fresh({ sets: [{ id: 'x1', exercise_id: 'C1' }, { id: 'x2', exercise_id: 'C1' }] });
   const r = await ctx.deleteCustomExercise(run('exerciseLibraryById.C1'));
