@@ -2,6 +2,18 @@
 
 Running log of architecture/behavior decisions for the workout tracker. Newest first.
 
+## 2026-11-30 — Custom exercises from the app (manual + coach), no migration (v3.10.0)
+
+**Context.** Exercises missing from the seed library were being added via seed migrations. The schema has supported per-user rows since `20260416000000` (RLS lets a user insert/update/delete only their own rows), so adding an exercise is a data insert, not a schema change. Spec: `docs/superpowers/specs/2026-11-30-custom-exercises-design.md`.
+
+**Decisions.**
+- **Two write paths, shared rules** (client form via anon client + RLS; coach `create_exercise` via service role behind the confirm gate). Rejected: chat pre-filling the form (breaks the propose→Confirm pattern) and a new `/api/exercises` endpoint (plumbing for one insert).
+- **Required fields** on both paths: equipment, primary muscle, movement pattern, weight mode. Secondary muscles optional. Validation uses full CHECK-constraint lists, not the trimmed picker-chip lists.
+- **Two-tier duplicate check.** Exact normalized name → refuse (or, if the existing row is a *bare* auto-created custom row from `ensureExerciseId`, complete it in place). Fuzzy `resolveLibraryRow` hit → "Did you mean…?" with an explicit Create-anyway (coach: `allow_similar` only after the client confirmed).
+- **Rename rewrites references.** Plans/templates store names; a rename that didn't rewrite them would make `ensureExerciseId` recreate a bare row under the old name on next log and fork history. So rename rewrites every plan/template entry that resolves to the row and keeps the old name in memory until reload.
+- **Delete is guarded**: blocked if any set references the row (`sets.exercise_id` has no ON DELETE) or any plan/template entry resolves to it.
+- **Coach is create-only.** Edit/rename/delete stay in the Exercise Library screen.
+
 ## 2026-10-07 — Agentic coach: tool use, confirm-gated writes, read-only training log (v3.8.0)
 
 **Context.** The coach chat was a single-shot Haiku call (500 tokens, no tools). We wanted the in-app coach to (1) run an evidence-based multi-week analysis and (2) edit the active plan + templates in plain language ("swap face pulls for rear delt flies on Day 2", "make the Jul 12 plan active again"), applied only after the user confirms — without ever touching the training log.
