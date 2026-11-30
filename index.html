@@ -3677,6 +3677,19 @@ input:disabled, button:disabled, textarea:disabled { opacity: 0.7; cursor: defau
 }
 .custom-form-actions .cancel { background: var(--surface2); color: var(--text); border: 1px solid var(--border); }
 .custom-form-actions .save { background: var(--accent2); color: #000; border: none; }
+.custom-form-actions .cf-delete { color: var(--danger, #f87171); }
+.cf-chip-wrap { flex-wrap: wrap; overflow-x: visible; }
+.cf-msg {
+  font-size: 13px; color: var(--text2); background: var(--surface2);
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+}
+.cf-msg-actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.cf-msg-actions button {
+  background: transparent; border: 1px solid var(--border); color: var(--accent);
+  font-family: 'Outfit', sans-serif; font-size: 12px; font-weight: 600;
+  padding: 6px 10px; border-radius: 8px; cursor: pointer;
+}
+.picker-create-inline { margin-top: 0; margin-bottom: 8px; }
 .export-format-row { display: flex; gap: 8px; }
 .export-format-option {
   flex: 1; display: flex; align-items: center; gap: 8px;
@@ -3820,47 +3833,27 @@ input:disabled, button:disabled, textarea:disabled { opacity: 0.7; cursor: defau
 
 <div class="modal-overlay" id="customFormOverlay">
   <div class="modal">
-    <h3>New Custom Exercise</h3>
+    <h3 id="cfTitle">New Custom Exercise</h3>
     <div class="custom-form">
       <div>
         <label for="cfName">Name</label>
-        <input type="text" id="cfName" placeholder="e.g. Incline Machine Press" autocomplete="off">
+        <input type="text" id="cfName" placeholder="e.g. Landmine Press" autocomplete="off">
       </div>
       <div>
         <label for="cfEquipment">Equipment</label>
-        <select id="cfEquipment">
-          <option value="">—</option>
-          <option value="barbell">Barbell</option>
-          <option value="dumbbell">Dumbbell</option>
-          <option value="cable">Cable</option>
-          <option value="machine">Machine</option>
-          <option value="smith machine">Smith machine</option>
-          <option value="bodyweight">Bodyweight</option>
-          <option value="band">Band</option>
-          <option value="other">Other</option>
-        </select>
+        <select id="cfEquipment"></select>
       </div>
       <div>
-        <label for="cfMuscle">Muscle group</label>
-        <select id="cfMuscle">
-          <option value="">—</option>
-          <option value="chest">Chest</option>
-          <option value="back">Back</option>
-          <option value="shoulders">Shoulders</option>
-          <option value="biceps">Biceps</option>
-          <option value="triceps">Triceps</option>
-          <option value="quads">Quads</option>
-          <option value="hamstrings">Hamstrings</option>
-          <option value="glutes">Glutes</option>
-          <option value="calves">Calves</option>
-          <option value="core">Core</option>
-          <option value="traps">Traps</option>
-          <option value="forearms">Forearms</option>
-          <option value="lower back">Lower back</option>
-          <option value="full body">Full body</option>
-          <option value="cardio">Cardio</option>
-          <option value="mobility">Mobility</option>
-        </select>
+        <label for="cfMuscle">Primary muscle</label>
+        <select id="cfMuscle"></select>
+      </div>
+      <div>
+        <label>Secondary muscles (optional)</label>
+        <div class="chip-row cf-chip-wrap" id="cfSecondary"></div>
+      </div>
+      <div>
+        <label for="cfPattern">Movement pattern</label>
+        <select id="cfPattern"></select>
       </div>
       <div>
         <label for="cfWeightMode">Weight mode</label>
@@ -3871,9 +3864,11 @@ input:disabled, button:disabled, textarea:disabled { opacity: 0.7; cursor: defau
           <option value="none">None</option>
         </select>
       </div>
+      <div class="cf-msg" id="cfMsg" hidden></div>
     </div>
     <div class="custom-form-actions">
       <button class="cancel" id="btnCfCancel" type="button">Cancel</button>
+      <button class="cancel cf-delete" id="btnCfDelete" type="button" hidden>Delete</button>
       <button class="save" id="btnCfSave" type="button">Save</button>
     </div>
   </div>

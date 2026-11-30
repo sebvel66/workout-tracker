@@ -1738,8 +1738,12 @@ function renderPickerResults() {
     matches.push(r);
     if (matches.length >= 200) break;
   }
+  var rawQ = (pickerState.search || '').trim();
   if (!matches.length) {
-    el.innerHTML = '<div class="picker-empty">No matches — try adjusting filters or create a custom exercise below.</div>';
+    el.innerHTML = rawQ
+      ? '<button type="button" class="picker-create picker-create-inline" data-picker-create="1">+ Create “' + escapeHtml(rawQ) + '”</button>'
+        + '<div class="picker-empty">No matches in your library.</div>'
+      : '<div class="picker-empty">No matches — try adjusting filters or create a custom exercise below.</div>';
     return;
   }
   var h = '';
@@ -1775,12 +1779,71 @@ function selectExerciseFromPicker(exerciseId) {
   else addExerciseToSession(row);
 }
 
-// ---- Custom-exercise form ----
-function openCustomForm() {
-  document.getElementById('cfName').value = '';
-  document.getElementById('cfEquipment').value = '';
-  document.getElementById('cfMuscle').value = '';
-  document.getElementById('cfWeightMode').value = 'total';
+// ---- Custom-exercise form (create + edit) ----
+// Shared by the picker (mid-workout) and the Exercise Library screen.
+// opts: { name?: prefill, row?: edit this custom row, onSaved?: fn(row|null) }
+// onSaved(null) means the row was deleted.
+var cfState = { row: null, onSaved: null, secondary: [], pendingRenameRefs: null, confirmDelete: false, busy: false };
+
+function fillSelect(id, values, current, blankLabel) {
+  var el = document.getElementById(id);
+  var h = blankLabel != null ? '<option value="">' + escapeHtml(blankLabel) + '</option>' : '';
+  for (var i = 0; i < values.length; i++) {
+    h += '<option value="' + escapeHtml(values[i]) + '">' + escapeHtml(values[i]) + '</option>';
+  }
+  el.innerHTML = h;
+  el.value = current || '';
+}
+
+function renderCfSecondary() {
+  var primary = document.getElementById('cfMuscle').value;
+  cfState.secondary = cfState.secondary.filter(function(m) { return m !== primary; });
+  var h = '';
+  for (var i = 0; i < EXERCISE_MUSCLES.length; i++) {
+    var m = EXERCISE_MUSCLES[i];
+    if (m === primary) continue;
+    var on = cfState.secondary.indexOf(m) !== -1;
+    h += '<button type="button" class="chip' + (on ? ' active' : '') + '" data-cf-secondary="' + escapeHtml(m) + '">' + escapeHtml(m) + '</button>';
+  }
+  document.getElementById('cfSecondary').innerHTML = h;
+}
+
+// Show a message in the form; actions = [{ label, fn }].
+function showCfMsg(text, actions) {
+  var el = document.getElementById('cfMsg');
+  if (!text) { el.hidden = true; el.innerHTML = ''; return; }
+  var h = '<div>' + escapeHtml(text) + '</div>';
+  if (actions && actions.length) {
+    h += '<div class="cf-msg-actions">';
+    for (var i = 0; i < actions.length; i++) h += '<button type="button" data-cf-action="' + i + '">' + escapeHtml(actions[i].label) + '</button>';
+    h += '</div>';
+  }
+  el.innerHTML = h;
+  el.hidden = false;
+  el.onclick = function(e) {
+    var b = e.target.closest ? e.target.closest('[data-cf-action]') : null;
+    if (b) actions[parseInt(b.getAttribute('data-cf-action'), 10)].fn();
+  };
+}
+
+function openCustomForm(opts) {
+  opts = (opts && typeof opts === 'object' && !opts.target) ? opts : {};
+  var row = opts.row || null;
+  cfState = {
+    row: row, onSaved: opts.onSaved || null,
+    secondary: row && Array.isArray(row.secondary_muscles) ? row.secondary_muscles.slice() : [],
+    pendingRenameRefs: null, confirmDelete: false, busy: false,
+  };
+  document.getElementById('cfTitle').textContent = row ? 'Edit Exercise' : 'New Custom Exercise';
+  document.getElementById('cfName').value = row ? row.name : (opts.name || '');
+  fillSelect('cfEquipment', EXERCISE_EQUIPMENT, row && row.equipment, '—');
+  fillSelect('cfMuscle', EXERCISE_MUSCLES, row && row.muscle_group, '—');
+  fillSelect('cfPattern', EXERCISE_PATTERNS, row && row.movement_pattern, '—');
+  document.getElementById('cfWeightMode').value = (row && row.weight_mode) || 'total';
+  document.getElementById('btnCfDelete').hidden = !(row && row.user_id != null);
+  document.getElementById('btnCfDelete').textContent = 'Delete';
+  renderCfSecondary();
+  showCfMsg(null);
   document.getElementById('customFormOverlay').classList.add('show');
   setTimeout(function(){ document.getElementById('cfName').focus(); }, 100);
 }
@@ -1789,35 +1852,125 @@ function closeCustomForm() {
   document.getElementById('customFormOverlay').classList.remove('show');
 }
 
-async function submitCustomForm() {
-  var name = (document.getElementById('cfName').value || '').trim();
-  if (!name) { showToast('Name is required', null); return; }
-  var equipment = document.getElementById('cfEquipment').value || null;
-  var muscle_group = document.getElementById('cfMuscle').value || null;
-  var weight_mode = document.getElementById('cfWeightMode').value || 'total';
-  var normalized = normName(name);
-  // If a seed or user row already exists with this name, reuse it silently.
-  if (exerciseLibraryByName[normalized]) {
-    selectExerciseFromPicker(exerciseLibraryByName[normalized].id);
-    closeCustomForm();
+function readCustomForm() {
+  return {
+    name: (document.getElementById('cfName').value || '').trim(),
+    equipment: document.getElementById('cfEquipment').value || null,
+    muscle_group: document.getElementById('cfMuscle').value || null,
+    secondary_muscles: cfState.secondary.slice(),
+    movement_pattern: document.getElementById('cfPattern').value || null,
+    weight_mode: document.getElementById('cfWeightMode').value || 'total',
+  };
+}
+
+function finishCustomForm(row) {
+  var cb = cfState.onSaved;
+  closeCustomForm();
+  if (cb) cb(row);
+}
+
+// Friendlier copy for the shared validator's field-named errors.
+function cfFieldError(msg) {
+  if (/^name/.test(msg)) return 'Give it a name.';
+  if (/^equipment/.test(msg)) return 'Pick the equipment.';
+  if (/^muscle_group/.test(msg)) return 'Pick the primary muscle.';
+  if (/^movement_pattern/.test(msg)) return 'Pick the movement pattern.';
+  return msg;
+}
+
+async function submitCustomForm(allowSimilar) {
+  if (cfState.busy) return;
+  var fields = readCustomForm();
+  var vErr = validateExerciseFields(fields);
+  if (vErr) { showCfMsg(cfFieldError(vErr)); return; }
+  cfState.busy = true;
+  try {
+    if (cfState.row) await submitCustomEdit(fields, allowSimilar === true);
+    else await submitCustomCreate(fields, allowSimilar === true);
+  } finally {
+    cfState.busy = false;
+  }
+}
+
+async function submitCustomCreate(fields, allowSimilar) {
+  var res = await createCustomExercise(fields, { allowSimilar: allowSimilar });
+  if (res.ok) {
+    showToast(res.completed ? 'Filled in ' + res.row.name : 'Added ' + res.row.name, null);
+    finishCustomForm(res.row);
     return;
   }
+  if (res.duplicate) {
+    var dup = res.duplicate.row;
+    var useIt = { label: 'Use ' + dup.name, fn: function() { finishCustomForm(dup); } };
+    if (res.duplicate.kind === 'exact') {
+      showCfMsg('“' + dup.name + '” already exists.', [useIt]);
+    } else {
+      showCfMsg('Did you mean “' + dup.name + '”?', [
+        useIt,
+        { label: 'Create anyway', fn: function() { submitCustomForm(true); } },
+      ]);
+    }
+    return;
+  }
+  showCfMsg("Couldn't save: " + res.error);
+}
+
+async function submitCustomEdit(fields, allowSimilar) {
+  var row = cfState.row;
+  var renamed = normName(fields.name) !== normName(row.name);
+  // First Save on a rename: show which plans/templates will be updated and
+  // require a second tap.
+  if (renamed && !cfState.pendingRenameRefs) {
+    var refs;
+    try { refs = await findExerciseReferences(row); }
+    catch (e) { showCfMsg("Couldn't check plans: " + ((e && e.message) || 'error')); return; }
+    if (refs.length) {
+      cfState.pendingRenameRefs = refs;
+      showCfMsg('Renaming will also update: ' + refs.map(function(r) {
+        return r.title + ' (' + r.kind + ')';
+      }).join(', ') + '. Tap Save again to confirm.');
+      return;
+    }
+  }
+  var res = await updateCustomExercise(row.id, fields, { allowSimilar: allowSimilar });
+  if (res.ok) {
+    if (res.activeRewritten) { buildTabs(); buildDay(currentDay); }
+    showToast('Saved' + (res.rewrote ? ' (updated ' + res.rewrote + ' plan' + (res.rewrote === 1 ? '' : 's') + ')' : ''), null);
+    finishCustomForm(res.row);
+    return;
+  }
+  if (res.duplicate) {
+    showCfMsg('That name is close to “' + res.duplicate.row.name + '”.', [
+      { label: 'Rename anyway', fn: function() { submitCustomForm(true); } },
+    ]);
+    return;
+  }
+  showCfMsg(res.error);
+}
+
+async function deleteFromCustomForm() {
+  var row = cfState.row;
+  if (!row || cfState.busy) return;
+  if (!cfState.confirmDelete) {
+    cfState.confirmDelete = true;
+    document.getElementById('btnCfDelete').textContent = 'Tap again to delete';
+    return;
+  }
+  cfState.busy = true;
   try {
-    var res = await sb.from('exercises').insert({
-      user_id: userId, name: normalized,
-      equipment: equipment, muscle_group: muscle_group,
-      weight_mode: weight_mode, is_custom: true,
-    }).select().single();
-    if (res.error) throw res.error;
-    exerciseLibrary.push(res.data);
-    exerciseLibraryByName[res.data.name] = res.data;
-    exerciseLibraryById[res.data.id] = res.data;
-    exerciseIdCache[res.data.name] = res.data.id;
-    closeCustomForm();
-    selectExerciseFromPicker(res.data.id);
-  } catch(err) {
-    console.error('submitCustomForm error:', err);
-    showToast("Couldn't create exercise: " + err.message, null);
+    var res = await deleteCustomExercise(row);
+    if (res.ok) {
+      showToast('Deleted ' + row.name, null);
+      finishCustomForm(null);
+      return;
+    }
+    cfState.confirmDelete = false;
+    document.getElementById('btnCfDelete').textContent = 'Delete';
+    if (res.reason === 'has_sets') showCfMsg('Has ' + res.count + ' logged set' + (res.count === 1 ? '' : 's') + ' — can’t delete.');
+    else if (res.reason === 'referenced') showCfMsg('Used in ' + res.refs.map(function(r) { return r.title; }).join(', ') + ' — remove it there first.');
+    else showCfMsg("Couldn't delete: " + (res.error || res.reason));
+  } finally {
+    cfState.busy = false;
   }
 }
 
@@ -10040,13 +10193,39 @@ document.getElementById('pickerRecent').addEventListener('click', function(e) {
   selectExerciseFromPicker(t.getAttribute('data-exercise-id'));
 });
 document.getElementById('pickerResults').addEventListener('click', function(e) {
+  if (e.target.closest && e.target.closest('[data-picker-create]')) {
+    openCustomFormFromPicker((pickerState.search || '').trim());
+    return;
+  }
   var t = e.target.closest ? e.target.closest('[data-exercise-id]') : null;
   if (!t) return;
   selectExerciseFromPicker(t.getAttribute('data-exercise-id'));
 });
-document.getElementById('btnOpenCustomForm').addEventListener('click', openCustomForm);
+function openCustomFormFromPicker(prefill) {
+  openCustomForm({
+    name: prefill || '',
+    onSaved: function(row) { if (row) selectExerciseFromPicker(row.id); },
+  });
+}
+document.getElementById('btnOpenCustomForm').addEventListener('click', function() {
+  openCustomFormFromPicker((pickerState.search || '').trim());
+});
 document.getElementById('btnCfCancel').addEventListener('click', closeCustomForm);
-document.getElementById('btnCfSave').addEventListener('click', submitCustomForm);
+document.getElementById('btnCfSave').addEventListener('click', function() { submitCustomForm(false); });
+document.getElementById('btnCfDelete').addEventListener('click', deleteFromCustomForm);
+document.getElementById('cfMuscle').addEventListener('change', renderCfSecondary);
+document.getElementById('cfName').addEventListener('input', function() {
+  // A changed name invalidates a pending rename confirmation.
+  cfState.pendingRenameRefs = null;
+});
+document.getElementById('cfSecondary').addEventListener('click', function(e) {
+  var t = e.target.closest ? e.target.closest('[data-cf-secondary]') : null;
+  if (!t) return;
+  var m = t.getAttribute('data-cf-secondary');
+  var i = cfState.secondary.indexOf(m);
+  if (i === -1) cfState.secondary.push(m); else cfState.secondary.splice(i, 1);
+  renderCfSecondary();
+});
 document.getElementById('customFormOverlay').addEventListener('click', function(e) {
   if (e.target === this) closeCustomForm();
 });
