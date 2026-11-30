@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node test/coach-tools.test.js && node test/exercise-rules.test.js"
+    "test": "node test/coach-tools.test.js && node test/exercise-rules.test.js && node test/custom-exercises-client.test.js"
   }
 }

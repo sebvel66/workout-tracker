@@ -495,18 +495,200 @@ async function loadExerciseLibrary() {
   exerciseLibrary = res.data || [];
   exerciseLibraryByName = {};
   exerciseLibraryById = {};
-  for (var i = 0; i < exerciseLibrary.length; i++) {
-    var row = exerciseLibrary[i];
-    var key = normName(row.name);
-    exerciseLibraryByName[key] = row;
-    exerciseLibraryById[row.id] = row;
-    exerciseIdCache[key] = row.id;
-    // Secondary index: also key by the dehyphenated form so lookups like
-    // "Pull Up" (no hyphen) resolve the seed "pull-up" (hyphenated).
-    var dh = key.replace(/-/g, ' ');
-    if (dh !== key && !exerciseLibraryByName[dh]) exerciseLibraryByName[dh] = row;
-  }
+  for (var i = 0; i < exerciseLibrary.length; i++) indexExerciseRow(exerciseLibrary[i]);
   await loadExercisePrefs();
+}
+
+// Index one library row into the in-memory lookups (name, id, id cache).
+function indexExerciseRow(row) {
+  var key = normName(row.name);
+  exerciseLibraryByName[key] = row;
+  exerciseLibraryById[row.id] = row;
+  exerciseIdCache[key] = row.id;
+  // Secondary index: also key by the dehyphenated form so lookups like
+  // "Pull Up" (no hyphen) resolve the seed "pull-up" (hyphenated).
+  var dh = key.replace(/-/g, ' ');
+  if (dh !== key && !exerciseLibraryByName[dh]) exerciseLibraryByName[dh] = row;
+}
+
+// ---- Custom exercises (v3.10.0) ----
+// Rules (validation, duplicate classification, plan-name rewrite) live in
+// exercise-rules.js, mirrored server-side for the coach's create_exercise.
+
+// Add or replace a row in the in-memory library (array kept sorted by name)
+// without a reload. Used after manual creates and coach create_exercise.
+function addToExerciseLibrary(row) {
+  if (!row || !row.id) return;
+  var existing = exerciseLibraryById[row.id];
+  if (existing) {
+    Object.assign(existing, row);
+    row = existing;
+  } else {
+    var at = 0;
+    while (at < exerciseLibrary.length && exerciseLibrary[at].name < row.name) at++;
+    exerciseLibrary.splice(at, 0, row);
+  }
+  indexExerciseRow(row);
+}
+
+function removeFromExerciseLibrary(row) {
+  var idx = exerciseLibrary.indexOf(row);
+  if (idx !== -1) exerciseLibrary.splice(idx, 1);
+  delete exerciseLibraryById[row.id];
+  Object.keys(exerciseLibraryByName).forEach(function(k) {
+    if (exerciseLibraryByName[k] === row) delete exerciseLibraryByName[k];
+  });
+  Object.keys(exerciseIdCache).forEach(function(k) {
+    if (exerciseIdCache[k] === row.id) delete exerciseIdCache[k];
+  });
+}
+
+function exerciseTaxonomy(fields) {
+  return {
+    equipment: fields.equipment,
+    muscle_group: fields.muscle_group,
+    secondary_muscles: Array.isArray(fields.secondary_muscles) ? fields.secondary_muscles.slice() : [],
+    movement_pattern: fields.movement_pattern,
+    weight_mode: fields.weight_mode,
+  };
+}
+
+// Create a custom exercise (or complete a bare auto-created one with the same
+// name). Returns { ok:true, row, completed } | { ok:false, duplicate:{kind,row} }
+// | { ok:false, error }. opts.allowSimilar creates despite a fuzzy match.
+async function createCustomExercise(fields, opts) {
+  opts = opts || {};
+  var vErr = validateExerciseFields(fields);
+  if (vErr) return { ok: false, error: vErr };
+  var c = classifyNewExerciseName(fields.name, exerciseLibrary, resolveLibraryRow);
+  if (c.kind === 'exact') return { ok: false, duplicate: { kind: 'exact', row: c.row } };
+  if (c.kind === 'similar' && !opts.allowSimilar) return { ok: false, duplicate: { kind: 'similar', row: c.row } };
+  try {
+    var res;
+    if (c.kind === 'bare') {
+      res = await sb.from('exercises').update(exerciseTaxonomy(fields))
+        .eq('id', c.row.id).eq('user_id', userId).select().single();
+    } else {
+      res = await sb.from('exercises').insert(Object.assign({
+        user_id: userId, name: normName(fields.name), is_custom: true,
+      }, exerciseTaxonomy(fields))).select().single();
+    }
+    if (res.error) throw res.error;
+    addToExerciseLibrary(res.data);
+    return { ok: true, row: exerciseLibraryById[res.data.id], completed: c.kind === 'bare' };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || 'Save failed.' };
+  }
+}
+
+// Plans (active, inactive, templates) with at least one entry that resolves
+// to `row`. Returns [{ plan, count }] with the full plan row (incl. data).
+async function scanExerciseRefs(row) {
+  var res = await sb.from('plans').select('id, title, template_name, is_active, is_template, data');
+  if (res.error) throw res.error;
+  var matches = function(n) { return resolveLibraryRow(n) === row; };
+  var out = [];
+  (res.data || []).forEach(function(p) {
+    var copy = JSON.parse(JSON.stringify(p.data || {}));
+    var count = rewritePlanExerciseNames(copy, matches, '\u0000');
+    if (count > 0) out.push({ plan: p, count: count });
+  });
+  return out;
+}
+
+function refSummary(p) {
+  return {
+    plan_id: p.id,
+    title: (p.is_template ? (p.template_name || p.title) : p.title) || 'Untitled',
+    kind: p.is_active ? 'active' : (p.is_template ? 'template' : 'plan'),
+  };
+}
+
+async function findExerciseReferences(row) {
+  var refs = await scanExerciseRefs(row);
+  return refs.map(function(r) { return refSummary(r.plan); });
+}
+
+async function countLoggedSets(exerciseId) {
+  var res = await sb.from('sets').select('id', { count: 'exact', head: true }).eq('exercise_id', exerciseId);
+  if (res.error) throw res.error;
+  return res.count || 0;
+}
+
+// Edit a custom exercise. A rename also rewrites every plan/template entry
+// that resolved to it, so logging those plans keeps hitting this row instead
+// of ensureExerciseId recreating a bare row under the old name. The old
+// normalized name keeps pointing at the row in memory until reload so an
+// in-progress session still resolves.
+// Returns { ok:true, row, rewrote, activeRewritten } | { ok:false, duplicate }
+// | { ok:false, error }.
+async function updateCustomExercise(id, fields, opts) {
+  opts = opts || {};
+  var old = exerciseLibraryById[id];
+  if (!old) return { ok: false, error: 'Exercise not found.' };
+  if (old.user_id == null) return { ok: false, error: 'Built-in exercises can’t be edited.' };
+  var vErr = validateExerciseFields(fields);
+  if (vErr) return { ok: false, error: vErr };
+  var newName = normName(fields.name);
+  var renamed = newName !== normName(old.name);
+  if (renamed) {
+    var c = classifyNewExerciseName(newName, exerciseLibrary, resolveLibraryRow, id);
+    if (c.kind === 'exact' || c.kind === 'bare') return { ok: false, error: 'Another exercise already uses that name.' };
+    if (c.kind === 'similar' && !opts.allowSimilar) return { ok: false, duplicate: { kind: 'similar', row: c.row } };
+  }
+  try {
+    var refs = renamed ? await scanExerciseRefs(old) : [];
+    var patch = exerciseTaxonomy(fields);
+    if (renamed) patch.name = newName;
+    var res = await sb.from('exercises').update(patch).eq('id', id).eq('user_id', userId).select().single();
+    if (res.error) throw res.error;
+    // Mutate in place: every holder of the row object (old-name index keys,
+    // session state) sees the new values; then index the new name.
+    addToExerciseLibrary(res.data);
+    var rewrote = 0, activeRewritten = false, failures = [];
+    if (renamed) {
+      var matches = function(n) { return exerciseLibraryById[id] && resolveLibraryRow(n) === exerciseLibraryById[id]; };
+      for (var i = 0; i < refs.length; i++) {
+        var p = refs[i].plan;
+        rewritePlanExerciseNames(p.data, matches, newName);
+        var up = await sb.from('plans').update({ data: p.data }).eq('id', p.id);
+        if (up.error) { failures.push(refSummary(p).title); continue; }
+        rewrote++;
+        if (p.id === activePlanId && plan) {
+          rewritePlanExerciseNames(plan, matches, newName);
+          activeRewritten = true;
+        }
+      }
+      if (activeRewritten) saveHydrationSnapshot();
+    }
+    if (failures.length) {
+      return { ok: false, error: 'Renamed, but couldn’t update: ' + failures.join(', ') + '. Try saving again.' };
+    }
+    return { ok: true, row: exerciseLibraryById[id], rewrote: rewrote, activeRewritten: activeRewritten };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || 'Save failed.' };
+  }
+}
+
+// Delete a custom exercise only when nothing depends on it: no logged sets
+// (sets.exercise_id has no ON DELETE) and no plan/template entry resolving
+// to it (logging that plan would recreate a bare row).
+// Returns { ok:true } | { ok:false, reason:'seed'|'has_sets'|'referenced', count?, refs? }
+// | { ok:false, error }.
+async function deleteCustomExercise(row) {
+  if (!row || row.user_id == null) return { ok: false, reason: 'seed' };
+  try {
+    var n = await countLoggedSets(row.id);
+    if (n > 0) return { ok: false, reason: 'has_sets', count: n };
+    var refs = await findExerciseReferences(row);
+    if (refs.length) return { ok: false, reason: 'referenced', refs: refs };
+    var res = await sb.from('exercises').delete().eq('id', row.id).eq('user_id', userId);
+    if (res.error) throw res.error;
+    removeFromExerciseLibrary(row);
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || 'Delete failed.' };
+  }
 }
 
 // Per-user timed overrides (v3.6.25). RLS scopes the select to the
