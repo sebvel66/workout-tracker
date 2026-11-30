@@ -66,11 +66,21 @@ function mockSupabase(state) {
     const u = String(url);
     const method = (init && init.method) || 'GET';
     if (method !== 'GET') {
-      writes.push({ method, url: u, body: init && init.body ? JSON.parse(init.body) : null });
+      const body = init && init.body ? JSON.parse(init.body) : null;
+      writes.push({ method, url: u, body });
+      // Exercise writes echo a representation and persist into state so a
+      // later read in the same turn sees the new/completed row.
+      if (u.includes('/exercises')) {
+        state.exerciseRows = state.exerciseRows || LIB_ROWS.slice();
+        let row;
+        if (method === 'POST') { row = Object.assign({ id: 'NEW_EX' }, body); state.exerciseRows = state.exerciseRows.concat([row]); }
+        else { const id = (u.match(/id=eq\.([^&]+)/) || [])[1]; row = state.exerciseRows.find((r) => r.id === id); Object.assign(row, body); }
+        return { ok: true, status: 200, text: async () => JSON.stringify([row]) };
+      }
       return { ok: true, status: 200, text: async () => JSON.stringify([{ id: 'NEW_ID' }]) };
     }
     let data = [];
-    if (u.includes('/exercises?')) data = LIB_ROWS;
+    if (u.includes('/exercises?')) data = state.exerciseRows || LIB_ROWS;
     else if (u.includes('/plans?') && u.includes('is_active=eq.true')) data = state.activePlan || [];
     else if (u.includes('/plans?') && u.includes('&id=eq.')) data = state.planById || [];
     else if (u.includes('/plans?')) data = state.planList || [];
@@ -141,8 +151,10 @@ for (const name of [...WRITE_TOOLS]) {
     });
   });
 }
-await test('COACH_TOOLS exposes all 4 read + 9 write tools', () => {
-  assert.strictEqual(COACH_TOOLS.length, 13);
+await test('COACH_TOOLS exposes all 5 read + 10 write tools', () => {
+  assert.strictEqual(COACH_TOOLS.length, 15);
+  assert.ok(WRITE_TOOLS.has('create_exercise'));
+  assert.ok(!WRITE_TOOLS.has('search_exercises'));
 });
 
 section('read tools');
@@ -362,6 +374,122 @@ await test('an unknown op is rejected', async () => {
     const r = await executeCoachTool('modify_session', { ops: [{ op: 'delete_everything' }] }, { userId: 'u1', actions: [], confirm: true });
     assert.strictEqual(r.ok, false);
     assert.match(r.content, /unknown op/);
+  });
+});
+
+section('create_exercise');
+const NEW_EX = {
+  name: 'Landmine Press', equipment: 'barbell', muscle_group: 'shoulders',
+  secondary_muscles: ['triceps', 'chest'], movement_pattern: 'vertical press', weight_mode: 'total',
+};
+const confirmCtx = () => ({ userId: 'u1', actions: [], confirm: true });
+await test('invalid muscle_group → error listing allowed values, no writes', async () => {
+  const m = mockSupabase({});
+  await withFetch(m, async () => {
+    const r = await executeCoachTool('create_exercise', { ...NEW_EX, muscle_group: 'delts' }, confirmCtx());
+    assert.strictEqual(r.ok, false);
+    assert.match(r.content, /muscle_group must be one of: chest/);
+    assert.strictEqual(m.writes.length, 0);
+  });
+});
+await test('secondary includes primary → error, no writes', async () => {
+  const m = mockSupabase({});
+  await withFetch(m, async () => {
+    const r = await executeCoachTool('create_exercise', { ...NEW_EX, secondary_muscles: ['shoulders'] }, confirmCtx());
+    assert.strictEqual(r.ok, false);
+    assert.match(r.content, /secondary/);
+    assert.strictEqual(m.writes.length, 0);
+  });
+});
+await test('exact existing name → already exists, no writes', async () => {
+  const m = mockSupabase({});
+  await withFetch(m, async () => {
+    const r = await executeCoachTool('create_exercise', { ...NEW_EX, name: 'Face Pull', muscle_group: 'shoulders', secondary_muscles: [] }, confirmCtx());
+    assert.strictEqual(r.ok, false);
+    assert.match(r.content, /already exists as "Face Pull"/);
+    assert.strictEqual(m.writes.length, 0);
+  });
+});
+await test('similar name → refused unless allow_similar', async () => {
+  const m = mockSupabase({});
+  await withFetch(m, async () => {
+    const args = { ...NEW_EX, name: 'face pulls', secondary_muscles: [] };
+    const r = await executeCoachTool('create_exercise', args, confirmCtx());
+    assert.strictEqual(r.ok, false);
+    assert.match(r.content, /similar to "Face Pull"/);
+    assert.strictEqual(m.writes.length, 0);
+    const r2 = await executeCoachTool('create_exercise', { ...args, allow_similar: true }, confirmCtx());
+    assert.strictEqual(r2.ok, true, r2.content);
+    assert.strictEqual(m.writes.filter((w) => w.method === 'POST').length, 1);
+  });
+});
+await test('new name → POST normalized custom row + create_exercise action', async () => {
+  const m = mockSupabase({});
+  await withFetch(m, async () => {
+    const ctx = confirmCtx();
+    const r = await executeCoachTool('create_exercise', NEW_EX, ctx);
+    assert.strictEqual(r.ok, true, r.content);
+    const post = m.writes.find((w) => w.method === 'POST' && w.url.includes('/exercises'));
+    assert.ok(post, 'expected a POST to /exercises');
+    assert.strictEqual(post.body.name, 'landmine press');
+    assert.strictEqual(post.body.user_id, 'u1');
+    assert.strictEqual(post.body.is_custom, true);
+    assert.deepStrictEqual(post.body.secondary_muscles, ['triceps', 'chest']);
+    assert.strictEqual(ctx.actions[0].type, 'create_exercise');
+    assert.strictEqual(ctx.actions[0].exercise.name, 'landmine press');
+    assert.strictEqual(ctx.actions[0].completed, false);
+  });
+});
+await test('bare custom row with the same name → PATCH completes it, no POST', async () => {
+  const bare = { id: 'B1', user_id: 'u1', name: 'sissy squat', equipment: null, muscle_group: null, movement_pattern: null, weight_mode: 'total', secondary_muscles: [] };
+  const m = mockSupabase({ exerciseRows: LIB_ROWS.concat([bare]) });
+  await withFetch(m, async () => {
+    const ctx = confirmCtx();
+    const r = await executeCoachTool('create_exercise', { name: 'Sissy Squat', equipment: 'bodyweight', muscle_group: 'quads', movement_pattern: 'squat', weight_mode: 'bodyweight' }, ctx);
+    assert.strictEqual(r.ok, true, r.content);
+    assert.ok(m.writes.some((w) => w.method === 'PATCH' && w.url.includes('id=eq.B1') && w.url.includes('user_id=eq.u1')));
+    assert.ok(!m.writes.some((w) => w.method === 'POST'));
+    assert.strictEqual(ctx.actions[0].completed, true);
+  });
+});
+await test('create then build_session with it in the same confirmed turn resolves', async () => {
+  const m = mockSupabase({});
+  await withFetch(m, async () => {
+    const ctx = confirmCtx();
+    const pre = await executeCoachTool('build_session', { exercises: [{ name: 'Face Pull', sets: [{ reps_target: 12 }] }] }, ctx); // warms ctx._lib
+    assert.strictEqual(pre.ok, true, pre.content);
+    const c = await executeCoachTool('create_exercise', NEW_EX, ctx);
+    assert.strictEqual(c.ok, true, c.content);
+    const b = await executeCoachTool('build_session', { exercises: [{ name: 'landmine press', sets: [{ reps_target: 8 }] }] }, ctx);
+    assert.strictEqual(b.ok, true, b.content);
+  });
+});
+
+section('search_exercises');
+await test('returns token matches with taxonomy, capped at 15', async () => {
+  await withFetch(mockSupabase({}), async () => {
+    const r = await executeCoachTool('search_exercises', { query: 'press' }, { userId: 'u1', actions: [] });
+    assert.strictEqual(r.ok, true);
+    const v = JSON.parse(r.content);
+    assert.ok(Array.isArray(v) && v.length >= 1 && v.length <= 15);
+    const hit = v.find((x) => x.name === 'Dumbbell Bench Press');
+    assert.ok(hit);
+    assert.strictEqual(hit.muscle_group, 'chest');
+    assert.strictEqual(hit.custom, false);
+  });
+});
+await test('multi-token query requires every token', async () => {
+  await withFetch(mockSupabase({}), async () => {
+    const v = JSON.parse((await executeCoachTool('search_exercises', { query: 'bench dumbbell' }, { userId: 'u1', actions: [] })).content);
+    assert.deepStrictEqual(v.map((x) => x.name), ['Dumbbell Bench Press']);
+    const none = JSON.parse((await executeCoachTool('search_exercises', { query: 'bench cable' }, { userId: 'u1', actions: [] })).content);
+    assert.strictEqual(none.length, 0);
+  });
+});
+await test('empty query → error', async () => {
+  await withFetch(mockSupabase({}), async () => {
+    const r = await executeCoachTool('search_exercises', { query: '  ' }, { userId: 'u1', actions: [] });
+    assert.strictEqual(r.ok, false);
   });
 });
 

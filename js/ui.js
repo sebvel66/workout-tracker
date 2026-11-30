@@ -6651,6 +6651,12 @@ function describeCoachAction(a) {
       return '✓ Built a session' + (a.title ? ' "' + a.title + '"' : '') + ' for today.';
     case 'modify_session':
       return '✓ Updated the current session.';
+    case 'create_exercise': {
+      var exName = (a.exercise && a.exercise.name) || '';
+      return a.completed
+        ? '✓ Filled in details for "' + exName + '" in your exercise library.'
+        : '✓ Added "' + exName + '" to your exercise library.';
+    }
     default:
       return 'Change applied.';
   }
@@ -6679,6 +6685,14 @@ async function handleCoachActions(actions) {
       appendCoachSystemMessage(liveLine);
       logCoachMessage('assistant', liveLine, 'chat', null, new Date().toISOString());
       continue;
+    }
+    // Library additions: merge the new/completed row into the in-memory
+    // library so the picker, logging, and Library screen see it without a reload.
+    if (a && a.type === 'create_exercise' && a.exercise) {
+      try {
+        addToExerciseLibrary(a.exercise);
+        if (isExerciseLibraryOpen()) renderExerciseLibrary();
+      } catch (e) { /* non-fatal: next load picks it up */ }
     }
     var line = describeCoachAction(a);
     appendCoachSystemMessage(line);

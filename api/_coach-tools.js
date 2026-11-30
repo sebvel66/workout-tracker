@@ -24,6 +24,10 @@ import {
   formatVolumeByMuscleGroup,
 } from './_history.js';
 import { validatePlanStrict, makeLib, expandSetRepeatsInPlan } from './_plan-validate.js';
+import {
+  normName, validateExerciseFields, classifyNewExerciseName, makeNameResolver,
+  EXERCISE_EQUIPMENT, EXERCISE_MUSCLES, EXERCISE_PATTERNS, EXERCISE_WEIGHT_MODES,
+} from './_exercise-rules.js';
 
 const DEFAULT_HISTORY_WEEKS = 6;  // v3.8.0 default (analyze default also 6)
 const MAX_HISTORY_WEEKS = 12;
@@ -108,14 +112,26 @@ const PROFILE_WRITABLE = new Set([
 ]);
 
 // Fetch (and per-request cache) the exercise library as a validator `lib`.
+async function getLibRows(userId, ctx) {
+  if (ctx && ctx._libRows) return ctx._libRows;
+  const rows = await sbJson(
+    `/exercises?or=(user_id.is.null,user_id.eq.${userId})&select=id,user_id,name,equipment,muscle_group,secondary_muscles,movement_pattern,weight_mode`
+  );
+  if (ctx) ctx._libRows = rows;
+  return rows;
+}
 async function getLib(userId, ctx) {
   if (ctx && ctx._lib) return ctx._lib;
-  const rows = await sbJson(
-    `/exercises?or=(user_id.is.null,user_id.eq.${userId})&select=name,equipment,muscle_group,secondary_muscles,movement_pattern,weight_mode`
-  );
-  const lib = makeLib(rows);
+  const lib = makeLib(await getLibRows(userId, ctx));
   if (ctx) ctx._lib = lib;
   return lib;
+}
+// Drop the per-request library cache so a later tool in the same turn sees a
+// row create_exercise just wrote.
+function invalidateLib(ctx) {
+  if (!ctx) return;
+  ctx._lib = null;
+  ctx._libRows = null;
 }
 
 function ok(content) { return { ok: true, content: content }; }
@@ -169,6 +185,17 @@ export const COACH_TOOLS = [
         plan_id: { type: 'string', description: 'The plan row id (uuid) from list_plans.' },
       },
       required: ['plan_id'],
+    },
+  },
+
+  {
+    name: 'search_exercises',
+    description:
+      "Search the client's exercise library (built-in + their custom exercises) by name. Every word of the query must appear in the name. Returns up to 15 matches with equipment, muscles, movement pattern, weight mode and whether it's custom. Use it to check whether an exercise exists before proposing create_exercise, and to find exact library names.",
+    input_schema: {
+      type: 'object',
+      properties: { query: { type: 'string', description: 'Words to match, e.g. "landmine press".' } },
+      required: ['query'],
     },
   },
 
@@ -258,6 +285,25 @@ export const COACH_TOOLS = [
     },
   },
 
+  {
+    name: 'create_exercise',
+    description:
+      "Add a custom exercise to the client's library so it can be logged and used in plans and sessions. Search first (search_exercises) so you don't duplicate one. Infer the taxonomy from the movement and show it in your proposal. If an existing exercise is similar, name it in the proposal and set allow_similar only if the client confirmed they want a separate one. If a bare auto-created row with the same name exists, this fills in its details instead. Cannot edit or delete exercises. Requires confirmation.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Exercise name, e.g. "Landmine Press".' },
+        equipment: { type: 'string', enum: EXERCISE_EQUIPMENT },
+        muscle_group: { type: 'string', enum: EXERCISE_MUSCLES, description: 'Primary muscle.' },
+        secondary_muscles: { type: 'array', items: { type: 'string', enum: EXERCISE_MUSCLES }, description: 'Other muscles meaningfully trained (not the primary). Optional.' },
+        movement_pattern: { type: 'string', enum: EXERCISE_PATTERNS },
+        weight_mode: { type: 'string', enum: EXERCISE_WEIGHT_MODES, description: "total = one load number; per_side = load per dumbbell/side; bodyweight = bodyweight + added load; none = no load." },
+        allow_similar: { type: 'boolean', description: 'Create even though a similar exercise exists — only after the client confirmed.' },
+      },
+      required: ['name', 'equipment', 'muscle_group', 'movement_pattern', 'weight_mode'],
+    },
+  },
+
   // ---- LIVE-SESSION tools (v3.9.0). These NEVER touch workouts/sets on the
   // server — they validate + resolve the request and emit a structured action
   // the FRONTEND applies through its existing live-log write paths (which own
@@ -307,7 +353,7 @@ export const COACH_TOOLS = [
 const WRITE_TOOLS = new Set([
   'update_plan', 'set_active_plan', 'activate_plan', 'end_active_plan',
   'save_template', 'delete_plan', 'update_coaching_profile',
-  'build_session', 'modify_session',
+  'build_session', 'modify_session', 'create_exercise',
 ]);
 
 // ---- read-only handlers ----
@@ -607,6 +653,61 @@ async function doModifySession(userId, args, ctx) {
   return ok(`Ready to apply ${normalized.length} change${normalized.length === 1 ? '' : 's'} to the current session.`);
 }
 
+// ---- exercise library tools (v3.10.0) ----
+
+async function searchExercises(userId, args, ctx) {
+  const tokens = normName(args.query).split(/\s+/).filter(Boolean);
+  if (!tokens.length) return err('query is required.');
+  const rows = await getLibRows(userId, ctx);
+  const out = [];
+  for (const r of rows) {
+    const n = normName(r.name);
+    if (!tokens.every((t) => n.includes(t))) continue;
+    out.push({
+      name: r.name, equipment: r.equipment || null, muscle_group: r.muscle_group || null,
+      secondary_muscles: r.secondary_muscles || [], movement_pattern: r.movement_pattern || null,
+      weight_mode: r.weight_mode || 'total', custom: r.user_id != null,
+    });
+    if (out.length >= 15) break;
+  }
+  return ok(JSON.stringify(out));
+}
+
+async function doCreateExercise(userId, args, ctx) {
+  const vErr = validateExerciseFields(args);
+  if (vErr) return err(vErr);
+  const rows = await getLibRows(userId, ctx);
+  const c = classifyNewExerciseName(args.name, rows, makeNameResolver(rows));
+  if (c.kind === 'exact') {
+    return err(`"${args.name}" already exists as "${c.row.name}" — use that name instead of creating a new exercise.`);
+  }
+  if (c.kind === 'similar' && args.allow_similar !== true) {
+    return err(`"${args.name}" is similar to "${c.row.name}", which already exists. Offer the client that exercise; set allow_similar only if they confirmed they want a separate one.`);
+  }
+  const taxonomy = {
+    equipment: args.equipment,
+    muscle_group: args.muscle_group,
+    secondary_muscles: Array.isArray(args.secondary_muscles) ? args.secondary_muscles : [],
+    movement_pattern: args.movement_pattern,
+    weight_mode: args.weight_mode,
+  };
+  let written;
+  if (c.kind === 'bare') {
+    written = await sbWrite('PATCH', `/exercises?id=eq.${c.row.id}&user_id=eq.${userId}`, taxonomy);
+  } else {
+    written = await sbWrite('POST', '/exercises', Object.assign({
+      user_id: userId, name: normName(args.name), is_custom: true,
+    }, taxonomy));
+  }
+  const row = Array.isArray(written) ? written[0] : written;
+  if (!row || !row.id) return err('Saving the exercise failed — nothing was returned.');
+  invalidateLib(ctx);
+  ctx.actions.push({ type: 'create_exercise', exercise: row, completed: c.kind === 'bare' });
+  return ok(c.kind === 'bare'
+    ? `Filled in the details for "${row.name}" in the library.`
+    : `Added "${row.name}" to the library. It can be used by that exact name right away.`);
+}
+
 // ---- executor ----
 // Returns { ok: boolean, content: string }. `content` is what goes in the
 // Anthropic tool_result block (a string); object results are JSON-encoded here
@@ -635,6 +736,8 @@ export async function executeCoachTool(name, input, ctx) {
         return ok(JSON.stringify(await getActivePlan(userId)));
       case 'list_plans':
         return ok(JSON.stringify(await listPlans(userId, !!args.templates_only)));
+      case 'search_exercises':
+        return await searchExercises(userId, args, ctx);
       case 'get_plan': {
         const v = await getPlan(userId, args.plan_id);
         if (v && v.__error) return err(v.__error);
@@ -650,6 +753,7 @@ export async function executeCoachTool(name, input, ctx) {
       case 'update_coaching_profile': return await doUpdateCoachingProfile(userId, args, ctx);
       case 'build_session':           return await doBuildSession(userId, args, ctx);
       case 'modify_session':          return await doModifySession(userId, args, ctx);
+      case 'create_exercise':         return await doCreateExercise(userId, args, ctx);
       default:
         return err(`Unknown tool: ${name}`);
     }
