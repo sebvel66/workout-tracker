@@ -9243,6 +9243,97 @@ document.getElementById('menuTemplates').addEventListener('click', function() {
   openTemplates();
 });
 
+// ---- Exercise Library (v3.10.0) ----
+// Browse the library outside a workout; add / edit / delete custom exercises.
+var exLibState = { search: '', showSeed: false };
+
+function openExerciseLibrary() {
+  exLibState = { search: '', showSeed: false };
+  document.getElementById('exLibSearch').value = '';
+  renderExerciseLibrary();
+  document.getElementById('exerciseLibraryOverlay').classList.add('show');
+}
+
+function closeExerciseLibrary() {
+  document.getElementById('exerciseLibraryOverlay').classList.remove('show');
+}
+
+function isExerciseLibraryOpen() {
+  var el = document.getElementById('exerciseLibraryOverlay');
+  return !!(el && el.classList.contains('show'));
+}
+
+function exLibRowHtml(r) {
+  var bare = isBareCustomRow(r);
+  var meta = bare ? [] : [r.equipment, r.muscle_group].filter(Boolean);
+  var h = '<button type="button" class="plans-row exlib-row" data-exlib-id="' + escapeHtml(r.id) + '">';
+  h += '<div class="plans-row-main"><div class="plans-row-title">' + escapeHtml(r.name);
+  if (bare) h += '<span class="exlib-needs">needs details</span>';
+  h += '</div>';
+  if (meta.length) h += '<div class="plans-row-meta">' + escapeHtml(meta.join(' · ')) + '</div>';
+  h += '</div><span class="exlib-chev">›</span></button>';
+  return h;
+}
+
+function renderExerciseLibrary() {
+  var body = document.getElementById('exLibBody');
+  if (!body) return;
+  var q = normName(exLibState.search);
+  var mine = [], seed = [];
+  for (var i = 0; i < exerciseLibrary.length; i++) {
+    var r = exerciseLibrary[i];
+    if (q && r.name.indexOf(q) === -1) continue;
+    (r.user_id != null ? mine : seed).push(r);
+  }
+  mine.sort(function(a, b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; });
+  var h = '<div class="exlib-section" style="cursor:default">My exercises (' + mine.length + ')</div>';
+  if (!mine.length) {
+    h += q
+      ? '<button type="button" class="picker-create" style="margin:6px 14px;width:calc(100% - 28px)" data-exlib-create="1">+ Create “' + escapeHtml(exLibState.search.trim()) + '”</button>'
+      : '<div class="history-empty">No custom exercises yet. Tap + to add one.</div>';
+  } else {
+    h += '<div class="plans-list">';
+    for (var m = 0; m < mine.length; m++) h += exLibRowHtml(mine[m]);
+    h += '</div>';
+  }
+  var open = exLibState.showSeed || !!q;
+  h += '<button type="button" class="exlib-section" data-exlib-toggle="1">' + (open ? '▾' : '▸') + ' Built-in library (' + seed.length + ')</button>';
+  if (open) {
+    h += '<div class="plans-list">';
+    for (var s = 0; s < seed.length; s++) h += exLibRowHtml(seed[s]);
+    h += '</div>';
+  }
+  body.innerHTML = h;
+}
+
+document.getElementById('menuExerciseLibrary').addEventListener('click', function() {
+  closeMenu();
+  openExerciseLibrary();
+});
+document.getElementById('btnExLibClose').addEventListener('click', closeExerciseLibrary);
+document.getElementById('exerciseLibraryOverlay').addEventListener('click', function(e) {
+  if (e.target === this) closeExerciseLibrary();
+});
+document.getElementById('btnExLibNew').addEventListener('click', function() {
+  openCustomForm({ name: exLibState.search.trim(), onSaved: renderExerciseLibrary });
+});
+document.getElementById('exLibSearch').addEventListener('input', function(e) {
+  exLibState.search = e.target.value || '';
+  renderExerciseLibrary();
+});
+document.getElementById('exLibBody').addEventListener('click', function(e) {
+  var t = e.target.closest ? e.target : null;
+  if (!t) return;
+  if (t.closest('[data-exlib-toggle]')) { exLibState.showSeed = !exLibState.showSeed; renderExerciseLibrary(); return; }
+  if (t.closest('[data-exlib-create]')) { openCustomForm({ name: exLibState.search.trim(), onSaved: renderExerciseLibrary }); return; }
+  var rowEl = t.closest('[data-exlib-id]');
+  if (!rowEl) return;
+  var row = exerciseLibraryById[rowEl.getAttribute('data-exlib-id')];
+  if (!row) return;
+  if (row.user_id != null) openCustomForm({ row: row, onSaved: renderExerciseLibrary });
+  else openExerciseHistory(row.name);
+});
+
 // Templates management modal.
 document.getElementById('btnTemplatesClose').addEventListener('click', closeTemplates);
 document.getElementById('templatesOverlay').addEventListener('click', function(e) {

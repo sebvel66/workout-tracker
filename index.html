@@ -552,6 +552,8 @@ html, body {
 .modal-overlay#templateEditorOverlay { z-index: 220; }
 .modal-overlay#saveTemplateOverlay { z-index: 250; }
 .modal-overlay#pickerOverlay { z-index: 300; }
+/* Custom-exercise form opens from the picker and the Exercise Library. */
+.modal-overlay#customFormOverlay { z-index: 310; }
 .modal-overlay.show { display: flex; }
 
 .modal {
@@ -2403,6 +2405,20 @@ button.body-rw-pill { cursor: pointer; border: 0; background: transparent; font:
 }
 .plans-hint strong { color: var(--text); font-weight: 600; }
 .plans-list { padding: 6px 0; }
+.exlib-search-wrap { padding: 10px 14px 0; }
+.exlib-new { color: var(--accent); font-size: 22px; }
+.exlib-section {
+  font-size: 10px; color: var(--text3); font-family: 'JetBrains Mono', monospace;
+  text-transform: uppercase; letter-spacing: 0.5px; padding: 14px 14px 4px;
+  background: transparent; border: none; width: 100%; text-align: left; cursor: pointer;
+}
+.exlib-row { cursor: pointer; width: 100%; background: transparent; border-left: none; border-right: none; border-top: none; text-align: left; color: inherit; font: inherit; }
+.exlib-row:active { background: var(--surface2); }
+.exlib-chev { color: var(--text3); font-size: 18px; flex-shrink: 0; }
+.exlib-needs {
+  display: inline-block; font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 600;
+  color: #000; background: #fbbf24; padding: 2px 6px; border-radius: 4px; margin-left: 6px; vertical-align: middle;
+}
 .plans-row {
   display: flex; align-items: center; gap: 12px;
   padding: 12px 14px;
@@ -3901,6 +3917,20 @@ input:disabled, button:disabled, textarea:disabled { opacity: 0.7; cursor: defau
   </div>
 </div>
 
+<div class="modal-overlay" id="exerciseLibraryOverlay">
+  <div class="history-modal">
+    <div class="history-header">
+      <button class="history-close exlib-new" id="btnExLibNew" type="button" aria-label="New exercise">+</button>
+      <div class="history-title">Exercise Library</div>
+      <button class="history-close" id="btnExLibClose" type="button">×</button>
+    </div>
+    <div class="exlib-search-wrap">
+      <input type="text" class="picker-search" id="exLibSearch" placeholder="Search exercises" autocomplete="off">
+    </div>
+    <div class="history-body" id="exLibBody"></div>
+  </div>
+</div>
+
 <div class="modal-overlay" id="exHistoryOverlay">
   <div class="history-modal">
     <div class="history-header">
@@ -4054,6 +4084,7 @@ input:disabled, button:disabled, textarea:disabled { opacity: 0.7; cursor: defau
       <button class="menu-row" id="menuGenerate" type="button">Analyze or generate plan or template</button>
       <button class="menu-row" id="menuPlans" type="button">Plans</button>
       <button class="menu-row" id="menuTemplates" type="button">Templates</button>
+      <button class="menu-row" id="menuExerciseLibrary" type="button">Exercise Library</button>
       <button class="menu-row" id="menuImport" type="button">Import Plan</button>
       <button class="menu-row" id="menuImportTemplate" type="button">Import Template</button>
       <button class="menu-row" id="menuExport" type="button">Export Data</button>
