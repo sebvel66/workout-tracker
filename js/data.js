@@ -2996,7 +2996,32 @@ function addExerciseToSession(exerciseRow) {
     };
     exerciseIdCache[exerciseRow.name] = exerciseRow.id;
     buildDay(currentDay);
+    persistAddedExercise(currentDay, ei);
   });
+}
+
+// Save every not-yet-saved set of a just-added exercise as a done=false row.
+// Before this, added exercises lived only in memory until a set was ticked
+// done — and hydrate() rebuilds today's state from DB rows on every app
+// open, so an added-but-unlogged exercise vanished when the app was closed
+// (the coach's chat history still said it was added, so it then refused to
+// re-add it). Creates the workout row if the session hasn't started, which
+// starts the session — adding work is a start signal. persistSet owns its
+// own error toast + retry, so this never throws.
+async function persistAddedExercise(di, ei) {
+  try {
+    var hadWorkout = !!(getOrInitToday(di) || {}).workoutId;
+    await ensureWorkout(di);
+    var exState = todayState && todayState.exercises['ex_' + ei];
+    if (!exState || !Array.isArray(exState.sets)) return;
+    for (var si = 0; si < exState.sets.length; si++) {
+      if (exState.sets[si] && !exState.sets[si].setId) await persistSet(di, ei, si);
+    }
+    if (!hadWorkout && currentDay === di) { buildTabs(); buildDay(di); }
+  } catch (err) {
+    console.error('persistAddedExercise error:', err);
+    showToast("Added exercise didn't save", function() { persistAddedExercise(di, ei); });
+  }
 }
 
 // Add an exercise to the current session with set schemes preserved
@@ -3006,7 +3031,11 @@ function addExerciseToSession(exerciseRow) {
 // reps as they work. Carries the template's exercise note through.
 // Used by the add-from-template picker. No-op (except isExtra: true)
 // semantics match addExerciseToSession — just with more sets.
-function addTemplateExerciseToSession(exerciseRow, templateExerciseBlob) {
+// opts.prefillReps (coach build/modify): also pre-fill reps (reps_target, else
+// the low end of reps_range) and duration, so the coach's suggestion is ready
+// to tick done as-is. The template picker keeps reps blank.
+function addTemplateExerciseToSession(exerciseRow, templateExerciseBlob, opts) {
+  var prefillReps = !!(opts && opts.prefillReps);
   if (!exerciseRow) return;
   if (viewModeFor(currentDay) !== 'editable') return;
   var st = getOrInitToday(currentDay);
@@ -3022,6 +3051,11 @@ function addTemplateExerciseToSession(exerciseRow, templateExerciseBlob) {
         // Pre-fill weight only when the template actually had one — null /
         // 0 is treated as "no suggestion" so the input placeholder shows —.
         if (s.weight != null && s.weight !== 0) setEntry.weight = Number(s.weight);
+        if (prefillReps) {
+          var r = suggestedRepsFromSet(s);
+          if (r != null) setEntry.reps = r;
+          if (s.duration_seconds != null) setEntry.duration_seconds = Number(s.duration_seconds);
+        }
         sets.push(setEntry);
       }
     } else {
@@ -3040,7 +3074,17 @@ function addTemplateExerciseToSession(exerciseRow, templateExerciseBlob) {
     };
     exerciseIdCache[exerciseRow.name] = exerciseRow.id;
     buildDay(currentDay);
+    persistAddedExercise(currentDay, ei);
   });
+}
+
+// Coach set blob → a single reps number to pre-fill: reps_target, else the
+// low end of a "8-12" reps_range. null when neither is usable.
+function suggestedRepsFromSet(s) {
+  if (!s) return null;
+  if (Number.isInteger(s.reps_target) && s.reps_target > 0) return s.reps_target;
+  var m = typeof s.reps_range === 'string' ? s.reps_range.match(/\d+/) : null;
+  return m ? parseInt(m[0], 10) : null;
 }
 
 function addExtraSet(ei) {
@@ -3100,6 +3144,9 @@ function addExtraSet(ei) {
     var insertIdx = Math.max(prescribedLen, exState.sets.length);
     exState.sets[insertIdx] = newSet;
     buildDay(currentDay);
+    // In a started session, save the new set now (done=false) so it survives
+    // closing the app. Pre-session on a plan day stays memory-only (above).
+    if (st.workoutId) persistSet(currentDay, ei, insertIdx);
   });
 }
 
@@ -3252,7 +3299,9 @@ async function deleteSet(di, ei, si) {
   }
   var indicesToRemove = [si].concat(dropChildren);
   var persisted = !!sl.setId;
-  if (persisted && !confirm('Delete this set?')) return;
+  // Added sets are now saved as soon as they're added (done=false), so only
+  // confirm when deleting a set that was actually logged.
+  if (persisted && sl.done && !confirm('Delete this set?')) return;
   try {
     if (persisted) {
       var r = await sb.from('sets').delete().eq('id', sl.setId);
@@ -5484,7 +5533,7 @@ async function _coachBuildSession(action) {
   for (var i = 0; i < exs.length; i++) {
     var row = resolveLibraryRow(exs[i].name);
     if (!row) { warnings.push('Skipped "' + exs[i].name + '" — not in the exercise library.'); continue; }
-    addTemplateExerciseToSession(row, { sets: exs[i].sets, note: exs[i].note });
+    addTemplateExerciseToSession(row, { sets: exs[i].sets, note: exs[i].note }, { prefillReps: true });
     added++;
   }
   buildTabs();
@@ -5514,7 +5563,7 @@ async function _coachModifySession(action) {
       if (op.op === 'add_exercise') {
         var row = resolveLibraryRow(op.name);
         if (!row) { warnings.push('Skipped add "' + op.name + '" — not in the exercise library.'); continue; }
-        addTemplateExerciseToSession(row, { sets: op.sets, note: op.note });
+        addTemplateExerciseToSession(row, { sets: op.sets, note: op.note }, { prefillReps: true });
         applied++;
       } else if (op.op === 'add_set') {
         if (await _coachAddSet(di, op)) applied++;
@@ -5556,9 +5605,13 @@ async function _coachAddSet(di, op) {
   if (idx < 0) return false;
   var sl = ex.sets[idx];
   if (op.weight != null) sl.weight = op.weight;
+  var reps = suggestedRepsFromSet(op);
+  if (reps != null) sl.reps = reps;
   if (op.duration_seconds != null) sl.duration_seconds = op.duration_seconds;
   if (!sl.startedAt) sl.startedAt = new Date().toISOString();
-  if (sl.setId) await persistSet(di, op.exercise_order, idx);
+  // Always persist (serialized per set behind addExtraSet's own save) so the
+  // coach's values land in the DB and survive closing the app.
+  await persistSet(di, op.exercise_order, idx);
   return true;
 }
 
@@ -5575,7 +5628,7 @@ async function _coachEditSet(di, op) {
   if (op.weight != null) sl.weight = op.weight;
   if (op.reps != null) sl.reps = op.reps;
   if (!sl.startedAt) sl.startedAt = new Date().toISOString();
-  if (sl.setId) await persistSet(di, op.exercise_order, op.set_index);
+  await persistSet(di, op.exercise_order, op.set_index);
   if (op.rpe != null) {
     ex.rpe = op.rpe;
     await updateExerciseFanOut(di, op.exercise_order);  // self-guards if nothing persisted
