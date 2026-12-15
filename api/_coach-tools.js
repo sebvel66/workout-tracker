@@ -22,6 +22,8 @@ import {
   formatVerbatimHistory,
   formatSummarizedHistory,
   formatVolumeByMuscleGroup,
+  fetchLastTrainedDate,
+  historyWindow,
 } from './_history.js';
 import { validatePlanStrict, makeLib, expandSetRepeatsInPlan } from './_plan-validate.js';
 import {
@@ -142,7 +144,7 @@ export const COACH_TOOLS = [
   {
     name: 'get_training_history',
     description:
-      "The client's logged training over the last N weeks (default 6, max 12). Returns the same per-week structure the plan/analyze prompts use: recent sessions verbatim with per-exercise sets (prescribed vs actual weight×reps, RPE, done/skipped, notes), older weeks summarized, and the weekly fractional sets-per-muscle table (Schoenfeld counting: primary 1.0 + each secondary 0.5) shown on the Body tab. Read-only. Use for multi-week reviews, progression/stagnation checks, adherence, and skip patterns.",
+      "The client's logged training over the last N weeks (default 6, max 12), anchored on their LAST TRAINED DAY: if they haven't trained recently, the window also covers the N weeks leading up to their most recent completed workout (a note at the top says so and gives the date), so a break never reads as 'no history'. Returns the same per-week structure the plan/analyze prompts use: recent sessions verbatim with per-exercise sets (prescribed vs actual weight×reps, RPE, done/skipped, notes), older weeks summarized, and the weekly fractional sets-per-muscle table (Schoenfeld counting: primary 1.0 + each secondary 0.5) shown on the Body tab. Read-only. Use for multi-week reviews, progression/stagnation checks, adherence, and skip patterns.",
     input_schema: {
       type: 'object',
       properties: {
@@ -153,6 +155,19 @@ export const COACH_TOOLS = [
           description: 'How many weeks of history to include. Defaults to 6; capped at 12.',
         },
       },
+    },
+  },
+  {
+    name: 'get_exercise_history',
+    description:
+      "Every logged session of ONE exercise over the N weeks (default 6, max 12) ending on the LAST DAY the client did it — not counted back from today, so it works after a break or for a lift they haven't done in a while. Per session: date, weight×reps per set (prescribed vs actual), RPE, done/skipped, notes. Use for 'what did I do last time on X', load suggestions for an exercise, and progression on one lift. Read-only.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        exercise: { type: 'string', description: 'Exercise name (library name; close variants resolve).' },
+        weeks: { type: 'integer', minimum: 1, maximum: MAX_HISTORY_WEEKS, description: 'Weeks back from the last time it was done. Defaults to 6.' },
+      },
+      required: ['exercise'],
     },
   },
   {
@@ -312,7 +327,7 @@ export const COACH_TOOLS = [
   {
     name: 'build_session',
     description:
-      "Build a brand-new workout for TODAY from scratch and drop it into the app as a standalone session the client can start logging right now. Use when they ask you to put a workout together to do now ('give me a push session', 'quick 20-min arms'). This creates an ad-hoc session (not tied to the active plan) and does NOT change the active plan. If they might instead want to KEEP it as a reusable plan, use set_active_plan (a new active plan) or save_template — ask first when it's ambiguous. Every exercise name must be an exact library name; per-set weight is a suggestion (reps are left blank for the client to log). Supersets aren't supported from chat yet — list members as separate exercises. Validated before it's applied. Requires confirmation.",
+      "Build a brand-new workout for TODAY from scratch and drop it into the app as a standalone session the client can start logging right now. Use when they ask you to put a workout together to do now ('give me a push session', 'quick 20-min arms'). This creates an ad-hoc session (not tied to the active plan) and does NOT change the active plan. If they might instead want to KEEP it as a reusable plan, use set_active_plan (a new active plan) or save_template — ask first when it's ambiguous. Every exercise name must be an exact library name; give every set a suggested weight AND reps_target (or duration_seconds for holds) — the app pre-fills both so the client can tick sets done as-is. Supersets aren't supported from chat yet — list members as separate exercises. Validated before it's applied. Requires confirmation.",
     input_schema: {
       type: 'object',
       properties: {
@@ -357,23 +372,71 @@ const WRITE_TOOLS = new Set([
 ]);
 
 // ---- read-only handlers ----
+function weeksWord(n) { return `${n} week${n === 1 ? '' : 's'}`; }
+
 async function getTrainingHistory(userId, weeksInput) {
   const weeks = clampInt(weeksInput, 1, MAX_HISTORY_WEEKS, DEFAULT_HISTORY_WEEKS);
   const verbatimWeeks = Math.min(MAX_VERBATIM_WEEKS, weeks);
-  const [activePlan, workouts] = await Promise.all([
+  const [activePlan, lastYmd] = await Promise.all([
     getActivePlanRow(userId),
-    fetchRecentWorkouts(userId, weeks),
+    fetchLastTrainedDate(userId),
   ]);
-  if (!workouts.length) {
-    return `No workouts logged in the last ${weeks} week${weeks === 1 ? '' : 's'}.`;
-  }
-  const { verbatim, summarized } = splitHistoryByRecency(workouts, verbatimWeeks);
+  if (!lastYmd) return 'No completed workouts on record yet.';
+  const win = historyWindow(weeks, lastYmd, todayYmd());
+  const workouts = await fetchRecentWorkouts(userId, weeks, win.startYmd);
   let out = '';
+  if (win.gap) {
+    out += `NOTE: No completed workouts in the last ${weeksWord(weeks)}. Last trained ${lastYmd} (${win.daysSinceLast} days ago). Showing the ${weeksWord(weeks)} leading up to that, plus anything since.\n\n`;
+  } else {
+    out += `Last trained ${lastYmd}. Window starts ${win.startYmd}.\n\n`;
+  }
+  // Verbatim = the most recent weeks of REAL training (anchored on the last
+  // trained day), not just the most recent calendar weeks.
+  const { verbatim, summarized } = splitHistoryByRecency(workouts, verbatimWeeks, lastYmd);
   out += formatVerbatimHistory(verbatim, activePlan, verbatimWeeks);
   out += formatSummarizedHistory(summarized);
   out += formatVolumeByMuscleGroup(workouts, weeks);
-  out = out.trim();
-  return out || `No completed sets in the last ${weeks} week${weeks === 1 ? '' : 's'}.`;
+  return out.trim();
+}
+
+// One exercise's sessions over the `weeks` weeks ending on the last day it
+// was completed. Resolves the name against the client's library (aliases,
+// parentheticals, plurals) and matches sets by actual exercise_id.
+async function getExerciseHistory(userId, args, ctx) {
+  const name = typeof args.exercise === 'string' ? args.exercise.trim() : '';
+  if (!name) return err('exercise (a name) is required.');
+  const weeks = clampInt(args.weeks, 1, MAX_HISTORY_WEEKS, DEFAULT_HISTORY_WEEKS);
+  const row = makeNameResolver(await getLibRows(userId, ctx))(name);
+  if (!row || !row.id) return err(`"${name}" isn't in the exercise library — try search_exercises for the exact name.`);
+  const lastYmd = await fetchLastTrainedDate(userId, row.id);
+  if (!lastYmd) return ok(`No completed sets of "${row.name}" on record.`);
+  const start = new Date(lastYmd + 'T00:00:00Z');
+  start.setUTCDate(start.getUTCDate() - weeks * 7);
+  const startYmd = start.toISOString().slice(0, 10);
+  const select = encodeURIComponent('performed_on,title,plan_id,sets!inner(set_order,exercise_order,weight,reps,rpe,done,note,prescribed_weight,prescribed_reps,duration_seconds,set_type)');
+  const workouts = await sbJson(
+    `/workouts?user_id=eq.${userId}&performed_on=gte.${startYmd}&performed_on=lte.${lastYmd}&sets.exercise_id=eq.${row.id}&order=performed_on.desc&select=${select}`
+  );
+  const daysAgo = Math.round((new Date(todayYmd() + 'T00:00:00Z') - new Date(lastYmd + 'T00:00:00Z')) / 86400000);
+  let out = `${row.name} (${row.weight_mode || 'total'}) — last done ${lastYmd} (${daysAgo} days ago). Sessions in the ${weeksWord(weeks)} up to then, newest first:\n`;
+  for (const w of workouts) {
+    const sets = (w.sets || []).slice().sort((a, b) => (a.exercise_order - b.exercise_order) || (a.set_order - b.set_order));
+    const setStrs = sets.map((s) => {
+      const body = s.duration_seconds != null && s.reps == null
+        ? `${s.weight != null ? s.weight + ' × ' : ''}${s.duration_seconds}s`
+        : `${s.weight != null ? s.weight : '?'}×${s.reps != null ? s.reps : '?'}`;
+      return body + (s.set_type === 'drop' ? ' (drop)' : '') + (s.done ? '' : ' (not completed)');
+    });
+    let line = `  ${w.performed_on}${w.plan_id ? '' : ' (ad-hoc)'}: ${setStrs.join(', ')}`;
+    const rpes = sets.map((s) => s.rpe).filter((v) => v != null);
+    if (rpes.length) line += ` | RPE ${Math.round(rpes.reduce((a, b) => a + b, 0) / rpes.length * 10) / 10}`;
+    const p = sets.find((s) => s.prescribed_weight != null || s.prescribed_reps != null);
+    if (p) line += ` | Prescribed: ${p.prescribed_weight != null ? p.prescribed_weight : '?'}×${p.prescribed_reps != null ? p.prescribed_reps : '?'}`;
+    const notes = [...new Set(sets.map((s) => s.note).filter(Boolean))];
+    if (notes.length) line += ` | Note: "${notes.join('; ')}"`;
+    out += line + '\n';
+  }
+  return ok(out.trim());
 }
 
 async function getActivePlanRow(userId) {
@@ -732,6 +795,8 @@ export async function executeCoachTool(name, input, ctx) {
       // read-only
       case 'get_training_history':
         return ok(await getTrainingHistory(userId, args.weeks));
+      case 'get_exercise_history':
+        return await getExerciseHistory(userId, args, ctx);
       case 'get_active_plan':
         return ok(JSON.stringify(await getActivePlan(userId)));
       case 'list_plans':

@@ -27,7 +27,7 @@ function sbFetch(route) {
   });
 }
 
-export async function fetchRecentWorkouts(userId, weeks) {
+export async function fetchRecentWorkouts(userId, weeks, startYmd) {
   // Sunday-anchored window: the last `weeks` COMPLETE prior calendar weeks
   // (Sun-Sat) PLUS the in-progress current week. Keeps weekly groupings in
   // the prompt aligned with planWeekLabel + the History browser (both
@@ -39,7 +39,10 @@ export async function fetchRecentWorkouts(userId, weeks) {
   weekSunday.setUTCDate(today.getUTCDate() - today.getUTCDay());
   const start = new Date(weekSunday);
   start.setUTCDate(start.getUTCDate() - weeks * 7);
-  const startStr = start.toISOString().slice(0, 10);
+  // startYmd (optional) widens the window to an earlier start — used by the
+  // coach's last-trained anchoring (historyWindow below).
+  let startStr = start.toISOString().slice(0, 10);
+  if (startYmd && startYmd < startStr) startStr = startYmd;
   // PostgREST FK disambiguation (v2.2.1+): sets has two FKs to exercises
   // (exercise_id and prescribed_exercise_id). "!exercise_id" picks the
   // actual-performed FK so the planner sees what the user actually did.
@@ -51,9 +54,12 @@ export async function fetchRecentWorkouts(userId, weeks) {
   return await res.json();
 }
 
-export function splitHistoryByRecency(workouts, verbatimWeeks) {
-  const cutoff = new Date();
-  cutoff.setDate(cutoff.getDate() - verbatimWeeks * 7);
+// anchorYmd (optional): count the verbatim weeks back from this date instead
+// of today, so after a training gap the most recent REAL sessions are the
+// verbatim ones rather than everything being summarized.
+export function splitHistoryByRecency(workouts, verbatimWeeks, anchorYmd) {
+  const cutoff = anchorYmd ? new Date(anchorYmd + 'T00:00:00Z') : new Date();
+  cutoff.setUTCDate(cutoff.getUTCDate() - verbatimWeeks * 7);
   const cutoffStr = cutoff.toISOString().slice(0, 10);
   const verbatim = [];
   const summarized = [];
@@ -235,4 +241,52 @@ function weekStartForDateString(ymd) {
   const dow = d.getUTCDay();
   d.setUTCDate(d.getUTCDate() - dow);
   return d.toISOString().slice(0, 10);
+}
+
+// ---- Last-trained anchoring (coach) ----
+// A window counted back from TODAY reads as "no history" after a break. These
+// anchor the window on the most recent day with a completed set instead.
+
+// Latest performed_on that has ≥1 done set (optionally for one exercise), or
+// null when there is none.
+export async function fetchLastTrainedDate(userId, exerciseId) {
+  let route = `/workouts?user_id=eq.${userId}&select=performed_on,sets!inner(id)&sets.done=eq.true`;
+  if (exerciseId) route += `&sets.exercise_id=eq.${exerciseId}`;
+  route += '&sets.limit=1&order=performed_on.desc&limit=1';
+  const res = await sbFetch(route);
+  if (!res.ok) throw new Error('Failed to fetch last training date');
+  const rows = await res.json();
+  return (rows && rows[0] && rows[0].performed_on) || null;
+}
+
+// The coach's history window: the usual last-`weeks` Sunday-anchored window
+// ending today, UNION the `weeks` weeks leading up to the last trained day.
+// When the client trains regularly the two coincide; after a gap the start
+// moves back so the last block of real training is always included.
+// Returns { startYmd, lastYmd, daysSinceLast, gap } — gap is true when
+// nothing was completed inside the today-anchored window.
+export function historyWindow(weeks, lastYmd, todayYmd) {
+  const today = todayYmd || new Date().toISOString().slice(0, 10);
+  const sundayOf = (ymd) => {
+    const d = new Date(ymd + 'T00:00:00Z');
+    d.setUTCDate(d.getUTCDate() - d.getUTCDay());
+    return d;
+  };
+  const back = (d) => {
+    const x = new Date(d);
+    x.setUTCDate(x.getUTCDate() - weeks * 7);
+    return x.toISOString().slice(0, 10);
+  };
+  const normalStart = back(sundayOf(today));
+  if (!lastYmd) return { startYmd: normalStart, lastYmd: null, daysSinceLast: null, gap: false };
+  const anchoredStart = back(sundayOf(lastYmd));
+  const daysSinceLast = Math.round(
+    (new Date(today + 'T00:00:00Z') - new Date(lastYmd + 'T00:00:00Z')) / 86400000
+  );
+  return {
+    startYmd: anchoredStart < normalStart ? anchoredStart : normalStart,
+    lastYmd,
+    daysSinceLast,
+    gap: lastYmd < normalStart,
+  };
 }

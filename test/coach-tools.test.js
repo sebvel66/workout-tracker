@@ -80,7 +80,14 @@ function mockSupabase(state) {
       return { ok: true, status: 200, text: async () => JSON.stringify([{ id: 'NEW_ID' }]) };
     }
     let data = [];
+    if (state.urls) state.urls.push(u);
     if (u.includes('/exercises?')) data = state.exerciseRows || LIB_ROWS;
+    else if (u.includes('/workouts?') && u.includes('sets!inner(id)')) {
+      const ex = (u.match(/sets\.exercise_id=eq\.([^&]+)/) || [])[1];
+      const d = ex ? (state.lastTrainedByEx || {})[ex] : state.lastTrained;
+      data = d ? [{ performed_on: d, sets: [{ id: 's' }] }] : [];
+    }
+    else if (u.includes('/workouts?') && u.includes('sets.exercise_id=eq.')) data = state.exerciseWorkouts || [];
     else if (u.includes('/plans?') && u.includes('is_active=eq.true')) data = state.activePlan || [];
     else if (u.includes('/plans?') && u.includes('&id=eq.')) data = state.planById || [];
     else if (u.includes('/plans?')) data = state.planList || [];
@@ -151,8 +158,9 @@ for (const name of [...WRITE_TOOLS]) {
     });
   });
 }
-await test('COACH_TOOLS exposes all 5 read + 10 write tools', () => {
-  assert.strictEqual(COACH_TOOLS.length, 15);
+await test('COACH_TOOLS exposes all 6 read + 10 write tools', () => {
+  assert.strictEqual(COACH_TOOLS.length, 16);
+  assert.ok(!WRITE_TOOLS.has('get_exercise_history'));
   assert.ok(WRITE_TOOLS.has('create_exercise'));
   assert.ok(!WRITE_TOOLS.has('search_exercises'));
 });
@@ -490,6 +498,84 @@ await test('empty query → error', async () => {
   await withFetch(mockSupabase({}), async () => {
     const r = await executeCoachTool('search_exercises', { query: '  ' }, { userId: 'u1', actions: [] });
     assert.strictEqual(r.ok, false);
+  });
+});
+
+// ======================= history anchoring =======================
+const { historyWindow } = await import('../api/_history.js');
+section('historyWindow (last-trained anchoring)');
+await test('regular training: window = usual today-anchored window, no gap', () => {
+  // 2026-12-15 is a Tuesday → this Sunday 12-13; 6 weeks back = 11-01.
+  const w = historyWindow(6, '2026-12-14', '2026-12-15');
+  assert.strictEqual(w.startYmd, '2026-11-01');
+  assert.strictEqual(w.gap, false);
+  assert.strictEqual(w.daysSinceLast, 1);
+});
+await test('after a 10-week break: window reaches 6 weeks before the last workout', () => {
+  // last trained Thu 2026-10-01 → its Sunday 09-27; 6 weeks back = 08-16.
+  const w = historyWindow(6, '2026-10-01', '2026-12-15');
+  assert.strictEqual(w.startYmd, '2026-08-16');
+  assert.strictEqual(w.gap, true);
+  assert.strictEqual(w.daysSinceLast, 75);
+});
+await test('no workouts at all → today-anchored window, no last date', () => {
+  const w = historyWindow(6, null, '2026-12-15');
+  assert.strictEqual(w.lastYmd, null);
+  assert.strictEqual(w.startYmd, '2026-11-01');
+});
+
+section('get_training_history');
+await test('after a break: fetches back from the last trained day and says so', async () => {
+  const state = {
+    urls: [], lastTrained: '2026-09-10',
+    workouts: [{ performed_on: '2026-09-10', plan_id: null, title: 'Push', sets: [
+      { exercise_order: 0, set_order: 0, weight: 70, reps: 10, done: true, exercises: { name: 'Dumbbell Bench Press', weight_mode: 'per_side', muscle_group: 'chest', secondary_muscles: [] } },
+    ] }],
+  };
+  await withFetch(mockSupabase(state), async () => {
+    const r = await executeCoachTool('get_training_history', { weeks: 6 }, { userId: 'u1', actions: [] });
+    assert.strictEqual(r.ok, true);
+    assert.match(r.content, /No completed workouts in the last 6 weeks\. Last trained 2026-09-10/);
+    // The Sep 10 session is the most recent real training → shown verbatim.
+    assert.match(r.content, /RECENT PERFORMANCE[\s\S]*Dumbbell Bench Press \(per_side\): 70×10/);
+    const wq = state.urls.find((u) => u.includes('performed_on=gte.'));
+    const start = wq.match(/performed_on=gte\.([0-9-]+)/)[1];
+    assert.ok(start <= '2026-07-30', 'window must reach 6 weeks before 2026-09-10, got ' + start);
+  });
+});
+await test('no completed workouts ever → plain message', async () => {
+  await withFetch(mockSupabase({}), async () => {
+    const r = await executeCoachTool('get_training_history', {}, { userId: 'u1', actions: [] });
+    assert.match(r.content, /No completed workouts on record/);
+  });
+});
+
+section('get_exercise_history');
+const EX_ROWS = LIB_ROWS.map((r, i) => Object.assign({ id: 'E' + i }, r));
+await test('window ends on the last day the exercise was done, resolves aliases', async () => {
+  const state = {
+    urls: [], exerciseRows: EX_ROWS, lastTrainedByEx: { E0: '2026-08-20' },
+    exerciseWorkouts: [{ performed_on: '2026-08-20', plan_id: 'P1', sets: [
+      { exercise_order: 2, set_order: 1, weight: 75, reps: 8, rpe: 9, done: true, prescribed_weight: 75, prescribed_reps: 8 },
+      { exercise_order: 2, set_order: 0, weight: 75, reps: 9, rpe: 8, done: true, prescribed_weight: 75, prescribed_reps: 8 },
+      { exercise_order: 2, set_order: 2, weight: 75, reps: null, done: false },
+    ] }],
+  };
+  await withFetch(mockSupabase(state), async () => {
+    const r = await executeCoachTool('get_exercise_history', { exercise: 'dumbbell bench press' }, { userId: 'u1', actions: [] });
+    assert.strictEqual(r.ok, true, r.content);
+    assert.match(r.content, /last done 2026-08-20/);
+    assert.match(r.content, /2026-08-20: 75×9, 75×8, 75×\? \(not completed\) \| RPE 8\.5 \| Prescribed: 75×8/);
+    const q = state.urls.find((u) => u.includes('sets.exercise_id=eq.E0') && u.includes('performed_on=lte.'));
+    assert.ok(q.includes('performed_on=lte.2026-08-20') && q.includes('performed_on=gte.2026-07-09'), q);
+  });
+});
+await test('unknown exercise → error; never-done → plain message', async () => {
+  await withFetch(mockSupabase({ exerciseRows: EX_ROWS }), async () => {
+    const bad = await executeCoachTool('get_exercise_history', { exercise: 'Zercher Squat' }, { userId: 'u1', actions: [] });
+    assert.strictEqual(bad.ok, false);
+    const none = await executeCoachTool('get_exercise_history', { exercise: 'Face Pull' }, { userId: 'u1', actions: [] });
+    assert.match(none.content, /No completed sets of "Face Pull"/);
   });
 });
 

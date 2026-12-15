@@ -5089,6 +5089,20 @@ async function buildCoachContext() {
   var recentCutoff = addDaysToDateString(weekStart, -weeksBack * 7);
 
   try {
+    // Anchor on the last trained day: after a break, a today-anchored window
+    // is empty and the coach reads it as "no history". Widen the window to
+    // also cover the N weeks before the most recent completed workout.
+    var lastTrained = await _fetchLastTrainedDate(userId).catch(function(e) {
+      console.warn('buildCoachContext last-trained failed:', e); return null;
+    });
+    var perfLabel = 'last ' + weeksBack + 'w + this week';
+    if (lastTrained && lastTrained < recentCutoff) {
+      var lastWeekStart = weekStartForLocalDate(new Date(lastTrained + 'T00:00:00'));
+      recentCutoff = addDaysToDateString(lastWeekStart, -weeksBack * 7);
+      perfLabel = 'no training in the last ' + weeksBack + 'w — last trained ' + lastTrained +
+        '; showing the ' + weeksBack + 'w before that';
+    }
+
     // Four parallel fetches. Plan comes from in-memory (hydrate loads it);
     // no DB round-trip needed for Layer 1 of semi-static context.
     // Volume trend uses COACH_CONTEXT_VOLUME_WEEKS (which already includes
@@ -5120,7 +5134,7 @@ async function buildCoachContext() {
     if (weekBlock) parts.push(weekBlock);
     var volumeBlock = _formatVolumeTrendForCoach(volumeTrend);
     if (volumeBlock) parts.push(volumeBlock);
-    var perfBlock = _formatRecentPerfForCoach(recentPerf);
+    var perfBlock = _formatRecentPerfForCoach(recentPerf, perfLabel);
     if (perfBlock) parts.push(perfBlock);
     var notesBlock = _formatRecentNotesForCoach(recentNotes);
     if (notesBlock) parts.push(notesBlock);
@@ -5221,7 +5235,19 @@ async function _fetchRecentExercisePerformance(uid, cutoffYmd) {
   return res.data || [];
 }
 
-function _formatRecentPerfForCoach(workouts) {
+// Latest performed_on with ≥1 completed set, or null.
+async function _fetchLastTrainedDate(uid) {
+  var res = await sb.from('workouts')
+    .select('performed_on, sets!inner(id)')
+    .eq('user_id', uid)
+    .eq('sets.done', true)
+    .order('performed_on', { ascending: false })
+    .limit(1);
+  if (res.error) throw res.error;
+  return (res.data && res.data[0] && res.data[0].performed_on) || null;
+}
+
+function _formatRecentPerfForCoach(workouts, windowLabel) {
   if (!Array.isArray(workouts) || !workouts.length) return '';
   // For each exercise name: collect the most recent <=3 workouts where the user
   // did that exercise, format as "Exercise: W×R/R/R (Apr 14), 60×10/10/10 (Apr 8)".
@@ -5265,7 +5291,7 @@ function _formatRecentPerfForCoach(workouts) {
   // Rank by most-recently-trained — entries with later first workout sort first.
   // Cheap proxy: rely on workouts iteration order (already desc by performed_on).
   names = names.slice(0, COACH_CONTEXT_MAX_EXERCISES_RECENT);
-  var out = 'RECENT PERFORMANCE (last ' + COACH_CONTEXT_RECENT_WEEKS + 'w + this week):';
+  var out = 'RECENT PERFORMANCE (' + (windowLabel || ('last ' + COACH_CONTEXT_RECENT_WEEKS + 'w + this week')) + '):';
   for (var n = 0; n < names.length; n++) {
     out += '\n  ' + names[n] + ': ' + perExercise[names[n]].join(', ');
   }
