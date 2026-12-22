@@ -1180,6 +1180,7 @@ function buildDay(di) {
 
   c.innerHTML = h;
   document.getElementById('setsComplete').textContent = cs;
+  updateBarClock();
   if (mode === 'editable') initSortableZones(di, false);
   document.getElementById('setsTotal').textContent = ts;
   document.getElementById('dayProgress').textContent = ts > 0 ? Math.round((cs / ts) * 100) + '%' : '0%';
@@ -1275,6 +1276,7 @@ function buildAdHocDay(di) {
 
   c.innerHTML = h;
   document.getElementById('setsComplete').textContent = cs;
+  updateBarClock();
   document.getElementById('setsTotal').textContent = ts;
   document.getElementById('dayProgress').textContent = ts > 0 ? Math.round((cs / ts) * 100) + '%' : '0%';
   initSortableZones(di, true);
@@ -8723,7 +8725,26 @@ function startTimerTick() {
     var el = document.getElementById('sessionTimer');
     if (!el) { stopTimerTick(); return; }
     el.textContent = fmtElapsed(sessionElapsedMs(todayState));
+    updateBarClock();
   }, 1000);
+}
+
+// Bottom-bar session clock (v3.11.1). Mirrors the top session bar for the
+// FOCUSED session: visible while in progress (running or paused), hidden
+// before Start and after Complete. Tap toggles pause/resume.
+function updateBarClock() {
+  var btn = document.getElementById('barClock');
+  if (!btn) return;
+  var st = todayState;
+  var live = !!(st && st.workoutId && st.startedAt && !st.endedAt &&
+    (st.isAdHoc ? currentDay === 'ah_' + st.workoutId : st.dayIndex === currentDay));
+  btn.classList.toggle('hidden', !live);
+  if (!live) return;
+  var paused = !!st.pausedAt;
+  btn.classList.toggle('paused', paused);
+  btn.setAttribute('aria-label', paused ? 'Resume session' : 'Pause session');
+  document.getElementById('barClockIcon').textContent = paused ? '▶' : '❚❚';
+  document.getElementById('barClockTime').textContent = fmtElapsed(sessionElapsedMs(st));
 }
 
 function stopTimerTick() {
@@ -10368,6 +10389,11 @@ document.getElementById('customFormOverlay').addEventListener('click', function(
 });
 
 // Day picker (replaces the old horizontal tab strip).
+document.getElementById('barClock').addEventListener('click', function() {
+  if (todayState && todayState.pausedAt) unpauseSession();
+  else pauseSession();
+});
+
 document.getElementById('dayPicker').addEventListener('change', async function(e) {
   var v = e.target.value;
   if (!v) return;

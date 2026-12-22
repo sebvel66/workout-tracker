@@ -538,6 +538,28 @@ html, body {
 .summary-stat-value { font-family: 'JetBrains Mono', monospace; font-size: 16px; font-weight: 700; color: var(--accent); }
 .summary-stat-label { font-size: 9px; color: var(--text3); text-transform: uppercase; letter-spacing: 0.5px; }
 
+.summary-stat-sep { color: var(--text3); font-weight: 400; margin: 0 1px; }
+.summary-actions { display: flex; align-items: center; gap: 8px; }
+.bar-clock {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: var(--surface2); color: var(--accent); border: 1px solid var(--border);
+  font-family: 'JetBrains Mono', monospace; font-size: 15px; font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  padding: 9px 12px; border-radius: 10px; cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.bar-clock.hidden { display: none; }
+.bar-clock-icon { font-size: 10px; color: var(--text2); letter-spacing: -1px; }
+.bar-clock:active { background: var(--surface); }
+.bar-clock.paused { color: var(--text2); border-color: rgba(250, 204, 21, 0.5); }
+.bar-clock.paused .bar-clock-icon { color: rgb(250, 204, 21); font-size: 11px; letter-spacing: 0; }
+/* Narrow phones: keep stats + "1:05:30" clock + Rest on one row. */
+@media (max-width: 360px) {
+  .summary-stats { gap: 10px; }
+  .bar-clock { font-size: 13px; padding: 8px 9px; gap: 4px; }
+  .summary-actions { gap: 6px; }
+  .finish-btn#btnRest { padding: 10px 14px; }
+}
 .finish-btn {
   background: var(--accent2); color: #000; border: none; font-family: 'Outfit', sans-serif;
   font-size: 14px; font-weight: 600; padding: 10px 20px; border-radius: 10px; cursor: pointer;
@@ -3776,19 +3798,23 @@ input:disabled, button:disabled, textarea:disabled { opacity: 0.7; cursor: defau
 <div class="summary-bar" id="summaryBar">
   <div class="summary-stats">
     <div class="summary-stat">
-      <div class="summary-stat-value" id="setsComplete">0</div>
-      <div class="summary-stat-label">Sets Done</div>
-    </div>
-    <div class="summary-stat">
-      <div class="summary-stat-value" id="setsTotal">0</div>
-      <div class="summary-stat-label">Total Sets</div>
+      <div class="summary-stat-value"><span id="setsComplete">0</span><span class="summary-stat-sep">/</span><span id="setsTotal">0</span></div>
+      <div class="summary-stat-label">Sets</div>
     </div>
     <div class="summary-stat">
       <div class="summary-stat-value" id="dayProgress">0%</div>
       <div class="summary-stat-label">Complete</div>
     </div>
   </div>
-  <button class="finish-btn" id="btnRest">Rest Timer</button>
+  <div class="summary-actions">
+    <!-- Session clock (v3.11.1): elapsed time + tap to pause/resume, so the
+         client never has to scroll to the top bar mid-workout. Shown only
+         while the focused session is in progress (running or paused). -->
+    <button class="bar-clock hidden" id="barClock" type="button" aria-label="Pause session">
+      <span class="bar-clock-icon" id="barClockIcon">❚❚</span><span class="bar-clock-time" id="barClockTime">0:00</span>
+    </button>
+    <button class="finish-btn" id="btnRest">Rest</button>
+  </div>
 </div>
 </div><!-- /#workoutView -->
 
