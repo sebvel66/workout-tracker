@@ -329,6 +329,30 @@ function renderDurationEditBtn(workoutId, currentMs, endedAt, ctx) {
     '" data-ctx="' + escapeAttr(ctx) + '" aria-label="Edit duration">✎</button>';
 }
 
+// Session bar for a started session (plan day or ad-hoc), three states:
+//   running   → live timer · Pause · Complete
+//   paused    → frozen timer ("Paused") · Resume · Complete   (v3.11.0)
+//   completed → final duration · Resume (restart)
+function renderSessionBar(state) {
+  if (!state || !state.startedAt) return '';
+  var ms = sessionElapsedMs(state);
+  if (state.endedAt) {
+    return '<div class="session-bar done resumable"><div class="session-duration">Session: ' + fmtDuration(ms) + '</div>' +
+      renderDurationEditBtn(state.workoutId, ms, state.endedAt, 'today') +
+      '<button class="session-btn session-resume" id="btnResumeSession" type="button">Resume</button></div>';
+  }
+  if (state.pausedAt) {
+    return '<div class="session-bar paused"><div class="session-timer" id="sessionTimer">Paused · ' + fmtElapsed(ms) + '</div>' +
+      renderDurationEditBtn(state.workoutId, ms, state.pausedAt, 'today') +
+      '<button class="session-btn session-resume" id="btnUnpauseSession" type="button">Resume</button>' +
+      '<button class="session-btn session-complete" id="btnCompleteSession">Complete</button></div>';
+  }
+  return '<div class="session-bar"><div class="session-timer" id="sessionTimer">' + fmtElapsed(ms) + '</div>' +
+    renderDurationEditBtn(state.workoutId, ms, null, 'today') +
+    '<button class="session-btn session-pause" id="btnPauseSession" type="button">Pause</button>' +
+    '<button class="session-btn session-complete" id="btnCompleteSession">Complete</button></div>';
+}
+
 // ---- Render helpers ----
 function renderSetRow(di, ei, si, sl, prescribedSet, weightMode, disabledAttr, prText, deletable, isCardio, displaySetNum, isTimed) {
   var currentUnit = getWeightUnit();
@@ -552,7 +576,7 @@ function buildTabs() {
       var dot = hasData ? '● ' : '';
       var label = d.short ? d.short + ' — ' + (d.name || '') : (d.name || 'Day ' + (i + 1));
       var inProg = planDayState && planDayState.workoutId && planDayState.startedAt && !planDayState.endedAt;
-      var suffix = inProg ? ' (in progress)' : '';
+      var suffix = inProg ? (planDayState.pausedAt ? ' (paused)' : ' (in progress)') : '';
       var sel_attr = currentDay === i ? ' selected' : '';
       h += '<option value="' + i + '"' + sel_attr + '>' + dot + escapeHtml(label) + suffix + '</option>';
     }
@@ -568,8 +592,23 @@ function buildTabs() {
       var adKey = 'ah_' + ah.workoutId;
       var adSel = currentDay === adKey ? ' selected' : '';
       var adInProg = ah.workoutId && ah.startedAt && !ah.endedAt;
-      var adSuffix = adInProg ? ' (in progress)' : '';
+      var adSuffix = adInProg ? (ah.pausedAt ? ' (paused)' : ' (in progress)') : '';
       h += '<option value="' + adKey + '"' + adSel + '>' + adDot + 'S' + (j + 1) + ' — ' + escapeHtml(adLabel) + adSuffix + '</option>';
+    }
+    h += '</optgroup>';
+  }
+  // Today's workouts from another plan (v3.11.0) — never hidden. Opening one
+  // shows it in the History detail view (it can't be a live plan-day tab: its
+  // day_index belongs to a different plan).
+  if (todayOtherWorkouts.length) {
+    // Nothing else to select (no plan, no ad-hoc): a placeholder keeps the
+    // first "Earlier today" entry from showing as selected — so picking it
+    // still fires change.
+    if (h === '') h += '<option disabled selected>Today\'s workouts</option>';
+    h += '<optgroup label="Earlier today">';
+    for (var oi = 0; oi < todayOtherWorkouts.length; oi++) {
+      var ow = todayOtherWorkouts[oi];
+      h += '<option value="ow_' + escapeAttr(ow.workoutId) + '">● ' + escapeHtml(ow.label) + '</option>';
     }
     h += '</optgroup>';
   }
@@ -1041,14 +1080,8 @@ function buildDay(di) {
   if (mode === 'editable') {
     if (!todayState || !todayState.workoutId) {
       h += '<button class="session-btn session-start" id="btnStartSession">Start Session</button>';
-    } else if (todayState.startedAt && !todayState.endedAt) {
-      h += '<div class="session-bar"><div class="session-timer" id="sessionTimer">' + fmtElapsed(sessionElapsedMs(todayState)) + '</div>' +
-           renderDurationEditBtn(todayState.workoutId, sessionElapsedMs(todayState), null, 'today') +
-           '<button class="session-btn session-complete" id="btnCompleteSession">Complete Session</button></div>';
-    } else if (todayState.startedAt && todayState.endedAt) {
-      h += '<div class="session-bar done resumable"><div class="session-duration">Session: ' + fmtDuration(sessionElapsedMs(todayState)) + '</div>' +
-           renderDurationEditBtn(todayState.workoutId, sessionElapsedMs(todayState), todayState.endedAt, 'today') +
-           '<button class="session-btn session-resume" id="btnResumeSession" type="button">Resume</button></div>';
+    } else {
+      h += renderSessionBar(todayState);
     }
     // Cancel affordance for accidentally-started sessions. Only shows when
     // the session is started (or paused) AND no sets have been completed —
@@ -1191,15 +1224,7 @@ function buildAdHocDay(di) {
 
   // Session bar: ad-hoc always has a workoutId from the moment of creation,
   // so it starts on the running-timer state.
-  if (state.startedAt && !state.endedAt) {
-    h += '<div class="session-bar"><div class="session-timer" id="sessionTimer">' + fmtElapsed(sessionElapsedMs(state)) + '</div>' +
-         renderDurationEditBtn(state.workoutId, sessionElapsedMs(state), null, 'today') +
-         '<button class="session-btn session-complete" id="btnCompleteSession">Complete Session</button></div>';
-  } else if (state.startedAt && state.endedAt) {
-    h += '<div class="session-bar done resumable"><div class="session-duration">Session: ' + fmtDuration(sessionElapsedMs(state)) + '</div>' +
-         renderDurationEditBtn(state.workoutId, sessionElapsedMs(state), state.endedAt, 'today') +
-         '<button class="session-btn session-resume" id="btnResumeSession" type="button">Resume</button></div>';
-  }
+  h += renderSessionBar(state);
 
   h += renderSessionLocation(di, state, false);
   h += renderSessionNotes(di, state, false);
@@ -8605,6 +8630,12 @@ async function onPickStartScreenTemplate(templateId, dayIndexAttr) {
 var __resumePromptAction = null;
 function promptResumeIfEnded(actionFn) {
   var st = todayState;
+  // Logging into a PAUSED (not completed) session just resumes it — the
+  // client is clearly training again; no prompt needed.
+  if (st && st.workoutId && st.pausedAt && !st.endedAt) {
+    unpauseSession().then(actionFn);
+    return;
+  }
   if (!st || !st.workoutId || !st.endedAt || st.suppressResumePrompt) {
     actionFn();
     return;
@@ -8687,7 +8718,7 @@ function dismissToast(id) {
 // ---- Session timer tick ----
 function startTimerTick() {
   stopTimerTick();
-  if (!todayState || !todayState.startedAt || todayState.endedAt) return;
+  if (!todayState || !todayState.startedAt || todayState.endedAt || todayState.pausedAt) return;
   sessionTimerInterval = setInterval(function() {
     var el = document.getElementById('sessionTimer');
     if (!el) { stopTimerTick(); return; }
@@ -10340,6 +10371,13 @@ document.getElementById('customFormOverlay').addEventListener('click', function(
 document.getElementById('dayPicker').addEventListener('change', async function(e) {
   var v = e.target.value;
   if (!v) return;
+  if (v.indexOf('ow_') === 0) {
+    // "Earlier today" entry: open it in History, keep the current tab focused.
+    buildTabs();  // snap the picker back to the focused tab
+    await openHistory();
+    await openHistoryDetail(v.slice(3));
+    return;
+  }
   var newDay = v.indexOf('ah_') === 0 ? v : parseInt(v, 10);
   focusTab(newDay);
   // Lazy-load historical only for plan-day tabs that don't have today's data
@@ -10607,6 +10645,18 @@ document.getElementById('workoutContainer').addEventListener('click', function(e
   if (completeBtn) {
     if (completeBtn.disabled) return;
     completeSession();
+    return;
+  }
+  var pauseBtn = target.closest ? target.closest('#btnPauseSession') : null;
+  if (pauseBtn) {
+    if (pauseBtn.disabled) return;
+    pauseSession();
+    return;
+  }
+  var unpauseBtn = target.closest ? target.closest('#btnUnpauseSession') : null;
+  if (unpauseBtn) {
+    if (unpauseBtn.disabled) return;
+    unpauseSession();
     return;
   }
   var resumeBtn = target.closest ? target.closest('#btnResumeSession') : null;

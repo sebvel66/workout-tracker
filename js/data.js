@@ -48,6 +48,14 @@ var todayPlanStates = {};
 // and an optional title.
 var todayAdHocs = [];
 
+// todayOtherWorkouts (v3.11.0): today's workouts that are neither an
+// active-plan day nor an ad-hoc — e.g. a session from a plan that was ended or
+// swapped out mid-day. They can't share a plan-day tab (day_index belongs to a
+// different plan), so the day picker lists them in an "Earlier today" group
+// that opens them in the History detail view. Shape:
+// [{ workoutId, planId, dayIndex, label, startedAt, endedAt }]
+var todayOtherWorkouts = [];
+
 // todayState: pointer to whichever workout state is currently focused in the
 // UI (updated by focusTab). Mutating handlers (toggleSet / logSet / logRPE /
 // logNote / logSub / completeSession) operate on todayState so they work
@@ -313,6 +321,7 @@ function stateFromWorkout(row) {
     workoutId: row.id, planId: row.plan_id, dayIndex: row.day_index,
     startedAt: row.started_at, endedAt: row.ended_at,
     pausedMs: row.paused_ms || 0,
+    pausedAt: row.paused_at || null,
     notes: row.notes || '',
     notesExpanded: !!(row.notes && row.notes.trim()),
     locationId: row.location_id || null,
@@ -3916,11 +3925,14 @@ async function updateAdHocTitle(workoutId, title) {
 // ---- Session timing ----
 // Effective elapsed ms for a session: wall-clock from started_at to either
 // ended_at or now, minus any accumulated pause time. Works for both active
-// and completed sessions.
+// and completed sessions. A paused session (pausedAt set) is frozen at the
+// moment it was paused.
 function sessionElapsedMs(state, nowMs) {
   if (!state || !state.startedAt) return 0;
   var start = new Date(state.startedAt).getTime();
-  var end = state.endedAt ? new Date(state.endedAt).getTime() : (nowMs || Date.now());
+  var end = state.endedAt ? new Date(state.endedAt).getTime()
+    : state.pausedAt ? new Date(state.pausedAt).getTime()
+    : (nowMs || Date.now());
   var paused = state.pausedMs || 0;
   return Math.max(0, end - start - paused);
 }
@@ -3946,9 +3958,11 @@ async function startSession(di) {
 
 async function completeSession() {
   if (!todayState || !todayState.workoutId) return;
-  var now = new Date().toISOString();
+  // Completing a paused session ends it at the moment it was paused, so the
+  // break isn't counted (and paused_at is cleared — completed, not paused).
+  var now = todayState.pausedAt || new Date().toISOString();
   try {
-    var r = await sb.from('workouts').update({ ended_at: now }).eq('id', todayState.workoutId);
+    var r = await sb.from('workouts').update({ ended_at: now, paused_at: null }).eq('id', todayState.workoutId);
     if (r.error) throw r.error;
   } catch(err) {
     console.error('completeSession error:', err);
@@ -3956,6 +3970,7 @@ async function completeSession() {
     return;
   }
   todayState.endedAt = now;
+  todayState.pausedAt = null;
   stopTimerTick();
   buildDay(currentDay);
   invalidateHistoryCache();
@@ -3995,6 +4010,92 @@ async function resumeSession() {
   todayState.suppressResumePrompt = false;
   buildDay(currentDay);
   invalidateHistoryCache();
+}
+
+// Build todayOtherWorkouts from today's workout rows that belong to a plan
+// other than the active one (v3.11.0). One plans query labels them
+// "<day name> · <plan title>". Never throws — on failure the entries still
+// appear with a generic label.
+async function setTodayOtherWorkouts(rows) {
+  rows = (rows || []).filter(function(r) { return r && r.plan_id && r.plan_id !== activePlanId; });
+  var plansById = {};
+  if (rows.length) {
+    var ids = rows.map(function(r) { return r.plan_id; }).filter(function(id, i, a) { return a.indexOf(id) === i; });
+    try {
+      var pr = await sb.from('plans').select('id, title, data').in('id', ids);
+      (pr.data || []).forEach(function(p) { plansById[p.id] = p; });
+    } catch (err) { console.warn('setTodayOtherWorkouts plans fetch failed:', err); }
+  }
+  todayOtherWorkouts = rows.map(function(r) {
+    var p = plansById[r.plan_id];
+    var day = p && p.data && Array.isArray(p.data.days) ? p.data.days[r.day_index] : null;
+    var dayName = (day && (day.short ? day.short + ' — ' + (day.name || '') : day.name))
+      || (r.day_index != null ? 'Day ' + (r.day_index + 1) : 'Workout');
+    var planTitle = (p && (p.title || (p.data && p.data.title))) || 'another plan';
+    return {
+      workoutId: r.id, planId: r.plan_id, dayIndex: r.day_index,
+      label: dayName + ' · ' + planTitle,
+      startedAt: r.started_at || null, endedAt: r.ended_at || null,
+    };
+  });
+}
+
+// Re-query today's workouts and rebuild todayOtherWorkouts — after the active
+// plan changes mid-day, the old plan's sessions become "Earlier today".
+async function refreshTodayOtherWorkouts() {
+  if (!userId) { todayOtherWorkouts = []; return; }
+  try {
+    var bounds = sessionBounds();
+    var res = await sb.from('workouts').select('id, plan_id, day_index, started_at, ended_at')
+      .eq('user_id', userId)
+      .gte('performed_at', bounds.start.toISOString())
+      .lt('performed_at', bounds.end.toISOString())
+      .order('performed_at', { ascending: true });
+    if (res.error) throw res.error;
+    await setTodayOtherWorkouts(res.data || []);
+  } catch (err) {
+    console.warn('refreshTodayOtherWorkouts failed:', err);
+  }
+}
+
+// Pause a running session (v3.11.0): stamp paused_at; the timer freezes.
+// The session stays in progress (ended_at null) — it is NOT completed.
+async function pauseSession() {
+  var st = todayState;
+  if (!st || !st.workoutId || !st.startedAt || st.endedAt || st.pausedAt) return;
+  var now = new Date().toISOString();
+  try {
+    var r = await sb.from('workouts').update({ paused_at: now }).eq('id', st.workoutId);
+    if (r.error) throw r.error;
+  } catch(err) {
+    console.error('pauseSession error:', err);
+    showToast("Couldn't pause session", function() { pauseSession(); });
+    return;
+  }
+  st.pausedAt = now;
+  stopTimerTick();
+  buildTabs();
+  buildDay(currentDay);
+}
+
+// Resume a paused session: roll the pause gap into paused_ms, clear paused_at.
+async function unpauseSession() {
+  var st = todayState;
+  if (!st || !st.workoutId || !st.pausedAt || st.endedAt) return;
+  var gapMs = Math.max(0, Date.now() - new Date(st.pausedAt).getTime());
+  var newPausedMs = (st.pausedMs || 0) + gapMs;
+  try {
+    var r = await sb.from('workouts').update({ paused_at: null, paused_ms: newPausedMs }).eq('id', st.workoutId);
+    if (r.error) throw r.error;
+  } catch(err) {
+    console.error('unpauseSession error:', err);
+    showToast("Couldn't resume session", function() { unpauseSession(); });
+    return;
+  }
+  st.pausedAt = null;
+  st.pausedMs = newPausedMs;
+  buildTabs();
+  buildDay(currentDay);
 }
 
 // ---- Coaching profile load/save ----
@@ -4189,6 +4290,8 @@ async function savePlanAsActive(newPlan) {
   dayIndicesDoneThisWeek = {};
   exerciseIdCache = {};
   currentDay = 0;
+  // The previous plan's sessions from today move to "Earlier today".
+  await refreshTodayOtherWorkouts();
 
   // Repopulate this-week's done-day indices for the new active plan so dots render
   // correctly in buildTabs below. Cheap query; new plans return nothing.
@@ -4229,6 +4332,8 @@ async function activateExistingPlan(planId) {
   dayIndicesDoneThisWeek = {};
   exerciseIdCache = {};
   currentDay = 0;
+  // The previous plan's sessions from today move to "Earlier today".
+  await refreshTodayOtherWorkouts();
 
   // Repopulate this-week's done-day indices for the new active plan so dots render
   // correctly in buildTabs below. Cheap query; new plans return nothing.
@@ -4271,6 +4376,8 @@ async function endActivePlan() {
   dayIndicesDoneThisWeek = {};
   exerciseIdCache = {};
   currentDay = 0;
+  // The previous plan's sessions from today move to "Earlier today".
+  await refreshTodayOtherWorkouts();
   suggestedDayIndex = null;
 
   // Coach context is plan-anchored; rebuild against the now-empty plan slot

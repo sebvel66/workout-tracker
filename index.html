@@ -3233,6 +3233,19 @@ input:disabled, button:disabled, textarea:disabled { opacity: 0.7; cursor: defau
   padding: 8px 14px; border-radius: 8px; cursor: pointer; flex-shrink: 0;
 }
 .session-btn.session-resume:active { background: var(--surface2); color: var(--text); }
+/* Pause (v3.11.0): running bar = timer ✎ · · · Pause Complete; paused bar =
+   frozen timer ✎ · · · Resume Complete. The first action button takes the
+   slack so the two actions sit together on the right. */
+.session-btn.session-pause {
+  background: transparent; color: var(--text2); border: 1px solid var(--border);
+  font-family: 'Outfit', sans-serif; font-size: 12px; font-weight: 600;
+  padding: 8px 14px; border-radius: 8px; cursor: pointer; flex-shrink: 0;
+  margin-left: auto;
+}
+.session-btn.session-pause:active { background: var(--surface2); color: var(--text); }
+.session-bar.paused { border-color: rgba(250, 204, 21, 0.35); }
+.session-bar.paused .session-timer { color: var(--text2); font-size: 16px; }
+.session-bar.paused #btnUnpauseSession { margin-left: auto; color: var(--text); }
 
 /* Drag-to-reorder exercise cards — SortableJS state classes. */
 .sort-zone { display: flex; flex-direction: column; }

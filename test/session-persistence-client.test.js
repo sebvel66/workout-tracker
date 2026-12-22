@@ -72,6 +72,7 @@ async function fresh(opts) {
     document: { addEventListener() {}, getElementById() { return null; } },
     localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
     showToast() {}, buildDay() {}, buildTabs() {}, refreshCoachForNewSession() {},
+    stopTimerTick() {}, startTimerTick() {}, invalidateHistoryCache() {},
     promptResumeIfEnded(fn) { fn(); },
     confirmCalls: 0,
     setTimeout, clearTimeout,
@@ -185,6 +186,57 @@ await test('deleting an untouched (not done) added set does not ask to confirm',
   await run('deleteSet(0, 1, 0)');
   assert.strictEqual(ctx.confirmCalls, 0);
   assert.strictEqual(db.sets.filter((s) => s.exercise_id === 'S2').length, 0);
+});
+
+console.log('\npause / resume / complete');
+const at = (iso) => new Date(iso).getTime();
+await test('pause stamps paused_at and freezes the timer; session stays in progress', async () => {
+  const { db, run } = await fresh({ started: true });
+  await run('pauseSession()');
+  const w = db.workouts[0];
+  assert.ok(w.paused_at, 'paused_at saved');
+  assert.strictEqual(w.ended_at == null, true, 'not completed');
+  const pausedAt = run('todayState.pausedAt');
+  const frozen = run('sessionElapsedMs(todayState, Date.now() + 10 * 60000)');
+  assert.strictEqual(frozen, at(pausedAt) - at(run('todayState.startedAt')), 'elapsed stops at the pause');
+});
+await test('resume rolls the pause gap into paused_ms and clears paused_at', async () => {
+  const { db, run } = await fresh({ started: true });
+  const pausedAt = new Date(Date.now() - 5 * 60000).toISOString();
+  run('todayState.pausedAt = ' + JSON.stringify(pausedAt) + ';');
+  await run('unpauseSession()');
+  const w = db.workouts[0];
+  assert.strictEqual(w.paused_at, null);
+  assert.ok(w.paused_ms >= 5 * 60000 - 50 && w.paused_ms < 5 * 60000 + 2000, 'paused_ms ≈ 5 min, got ' + w.paused_ms);
+  assert.strictEqual(run('todayState.pausedAt'), null);
+});
+await test('completing while paused ends the session at the pause moment', async () => {
+  const { db, run } = await fresh({ started: true });
+  const pausedAt = new Date(Date.now() - 20 * 60000).toISOString();
+  run('todayState.pausedAt = ' + JSON.stringify(pausedAt) + ';');
+  await run('completeSession()');
+  const w = db.workouts[0];
+  assert.strictEqual(w.ended_at, pausedAt);
+  assert.strictEqual(w.paused_at, null);
+  assert.strictEqual(run('todayState.pausedAt'), null);
+});
+await test('hydrated rows carry paused_at into state', async () => {
+  const { run } = await fresh({});
+  assert.strictEqual(run('stateFromWorkout({ id: "W9", plan_id: null, started_at: "2026-12-22T10:00:00Z", paused_at: "2026-12-22T10:30:00Z", sets: [] }).pausedAt'), '2026-12-22T10:30:00Z');
+});
+
+console.log('\n"Earlier today" — other-plan workouts are listed, not hidden');
+await test('lists today\'s workouts from other plans with day + plan labels; skips active plan + ad-hoc', async () => {
+  const { db, run } = await fresh({});
+  db.plans = [{ id: 'OLD', title: 'Old Split', data: { days: [{ name: 'Push' }, { short: 'D2', name: 'Pull' }] } }];
+  await run('setTodayOtherWorkouts(' + JSON.stringify([
+    { id: 'A', plan_id: 'P1', day_index: 0 },
+    { id: 'B', plan_id: null, day_index: null },
+    { id: 'C', plan_id: 'OLD', day_index: 1, ended_at: 'x' },
+    { id: 'D', plan_id: 'GONE', day_index: 2 },
+  ]) + ')');
+  assert.deepStrictEqual(JSON.parse(run('JSON.stringify(todayOtherWorkouts.map(function(o){ return [o.workoutId, o.label]; }))')),
+    [['C', 'D2 — Pull · Old Split'], ['D', 'Day 3 · another plan']]);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

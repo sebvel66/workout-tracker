@@ -7,7 +7,7 @@
 
 // Bump this on every deploy. Displayed at the bottom of the app so stale-
 // cache issues can be diagnosed from the client ("which version am I on?").
-var APP_VERSION = 'v3.10.1';
+var APP_VERSION = 'v3.11.0';
 
 // Paint the version tag in the bottom-right as soon as APP_VERSION is declared.
 // DOM is already parsed here (all the script tags sit at the end of <body>).
@@ -131,9 +131,10 @@ async function hydrate() {
       // (dayIndicesDoneThisWeek, suggestedDayIndex) are skipped — irrelevant
       // when there's no plan.
       var bounds = sessionBounds();
+      // All of today's workouts (v3.11.0: not just ad-hocs) — plan workouts
+      // from an ended plan go to the "Earlier today" picker group.
       var pAdHocs = sb.from('workouts').select('*, sets(*)')
         .eq('user_id', userId)
-        .is('plan_id', null)
         .gte('performed_at', bounds.start.toISOString())
         .lt('performed_at', bounds.end.toISOString())
         .order('performed_at', { ascending: true });
@@ -153,10 +154,13 @@ async function hydrate() {
       // fresh rows to avoid duplicates (same pattern as plan hydrate).
       todayAdHocs = [];
       todayPlanStates = {};
+      todayOtherWorkouts = [];
       if (wRes && !wRes.error) {
         var rows = wRes.data || [];
+        await setTodayOtherWorkouts(rows);
         for (var i = 0; i < rows.length; i++) {
           var row = rows[i];
+          if (row.plan_id !== null) continue;  // listed under "Earlier today"
           var adState = stateFromWorkout(row);
           adState.title = row.title || null;
           adState.isAdHoc = true;
@@ -296,8 +300,10 @@ async function hydrate() {
           }
         }
         // Else (row.plan_id !== activePlanId && row.plan_id !== null):
-        // old-plan workout from a mid-day import — skipped per Feature 3 fix.
+        // old-plan workout (plan ended / switched mid-day). Not a live tab —
+        // listed under "Earlier today" (setTodayOtherWorkouts below).
       }
+      await setTodayOtherWorkouts(rows);
     }
 
     // Focus hierarchy:
