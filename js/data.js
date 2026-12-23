@@ -2189,6 +2189,23 @@ function formatDurationMSS(seconds) {
   return m + ':' + (sec < 10 ? '0' : '') + sec;
 }
 
+// Hold/timed-set entry (v3.11.2), microwave style: digits fill from the
+// right — the last two are seconds, anything before is minutes. "30" → 30s,
+// "0030" → 30s, "130" → 1:30, "90" → 90s. "m:ss" still works. Bare numbers on
+// CARDIO stay minutes (parseDurationMSS) — "20" there means a 20-min run;
+// on a plank/dead hang it meant "20 minutes" by accident, the bug this fixes.
+function parseHoldInput(text) {
+  if (text == null) return null;
+  var t = String(text).trim();
+  if (!t) return null;
+  if (t.indexOf(':') > -1) return parseDurationMSS(t);
+  var digits = t.replace(/\D/g, '');
+  if (!digits) return null;
+  var secs = parseInt(digits.slice(-2), 10);
+  var mins = digits.length > 2 ? parseInt(digits.slice(0, -2), 10) : 0;
+  return mins * 60 + secs;
+}
+
 function parseDurationMSS(text) {
   if (text == null) return null;
   var t = String(text).trim();

@@ -145,12 +145,16 @@ function renderWeightModeChip(ei, mode, meta, ctx, workoutId) {
 function renderTimedChip(ei, isTimed, meta, ctx) {
   if (!meta) return '';
   if (meta.muscle_group === 'cardio') return '';
-  var label = isTimed ? 'timed' : 'reps';
+  // v3.11.2: label reads as the current mode with an icon, and the button
+  // says what tapping does — the bare "timed"/"reps" word read as a status,
+  // not a switch.
+  var label = isTimed ? '⏱ time' : '# reps';
   var classes = 'timed-chip' + (isTimed ? ' is-timed' : '');
   if (ctx === 'history-readonly') {
     return '<span class="' + classes + ' is-readonly">' + label + '</span>';
   }
-  return '<button class="' + classes + '" type="button" data-toggle-timed-ei="' + ei + '">' + label + '</button>';
+  var hint = isTimed ? 'Log reps instead of time' : 'Log time instead of reps';
+  return '<button class="' + classes + '" type="button" data-toggle-timed-ei="' + ei + '" title="' + hint + '" aria-label="' + hint + '">' + label + '</button>';
 }
 
 // v3.7.5: at-a-glance muscles line under the exercise name during a workout.
@@ -428,13 +432,23 @@ function renderSetRow(di, ei, si, sl, prescribedSet, weightMode, disabledAttr, p
       var tPh = (prescribedSet && prescribedSet.duration_seconds != null)
         ? formatDurationMSS(prescribedSet.duration_seconds) : 'mm:ss';
       out += '<div class="input-group"><label class="input-label">TIME</label>';
-      out += '<input type="text" inputmode="text" class="set-input" value="' + escapeAttr(tDur) +
-        '" placeholder="' + escapeAttr(tPh) +
+      // v3.11.2: number keypad + microwave entry (data-hold → parseHoldInput:
+      // "30" = 0:30, "130" = 1:30), no colon needed.
+      out += '<input type="text" inputmode="numeric" pattern="[0-9:]*" class="set-input" data-hold="1" value="' + escapeAttr(tDur) +
+        '" placeholder="' + escapeAttr(tPh === 'mm:ss' ? 'secs' : tPh) +
         '" data-di="' + di + '" data-ei="' + ei + '" data-si="' + si + '" data-field="duration_seconds" onfocus="this.select()"' + disabledAttr + '>';
       out += '</div>';
-      if (!disabledAttr) {
-        out += '<button class="hold-timer-start" type="button" data-hold-di="' + escapeAttr(String(di)) +
-          '" data-hold-ei="' + ei + '" data-hold-si="' + si + '" aria-label="Start hold timer" title="Start hold timer">▶</button>';
+      if (!disabledAttr && String(di) !== 'history') {
+        if (sl.done && sl.duration_seconds != null) {
+          // Logged: quick ±5s nudge instead of retyping.
+          out += '<div class="hold-adjust">' +
+            '<button class="hold-adjust-btn" type="button" data-hold-adjust="-5" data-hold-ei="' + ei + '" data-hold-si="' + si + '" aria-label="Minus 5 seconds">−5</button>' +
+            '<button class="hold-adjust-btn" type="button" data-hold-adjust="5" data-hold-ei="' + ei + '" data-hold-si="' + si + '" aria-label="Plus 5 seconds">+5</button>' +
+            '</div>';
+        } else {
+          out += '<button class="hold-timer-start" type="button" data-hold-di="' + escapeAttr(String(di)) +
+            '" data-hold-ei="' + ei + '" data-hold-si="' + si + '" aria-label="Start hold timer" title="Start hold timer">▶</button>';
+        }
       }
     } else {
       out += '<div class="input-group"><label class="input-label">REPS</label>';
@@ -4459,7 +4473,7 @@ function onHistorySetInputChange(input) {
   var sl = detail.state.exercises['ex_' + ei] && detail.state.exercises['ex_' + ei].sets[si];
   if (!sl || !sl.setId) return;
   // Parse value per field type — same rules as logSet's input handler.
-  var val = input.value;
+  var val = holdInputValue(input);
   var parsed;
   if (val === '' || val == null) {
     parsed = null;
@@ -8959,18 +8973,59 @@ function updateRestDisplay() {
 // persists and the rest timer fires exactly as a check-tap would.
 var holdStartMs = 0;
 var holdInterval = null;
-var holdTarget = null;   // { di, ei, si }
+var holdTarget = null;   // { di, ei, si, targetSecs, chimed }
+
+// Set-input value for logSet / history edits: timed-hold inputs (data-hold)
+// are normalized from microwave entry ("130" → "1:30") so the shared
+// duration parser reads them as seconds, not minutes. Others pass through.
+function holdInputValue(input) {
+  var v = input.value;
+  if (!input.getAttribute || input.getAttribute('data-hold') !== '1') return v;
+  var secs = parseHoldInput(v);
+  return secs == null ? '' : formatDurationMSS(secs);
+}
+
+// The hold's target: the set's own (pre-filled / typed) time if not yet
+// logged, else the plan prescription. null = no target (just count up).
+function _holdTargetSecs(di, ei, si) {
+  var st = isAdHocKey(di) ? findAdHoc(di) : todayPlanStates[di];
+  var exState = st && st.exercises ? st.exercises['ex_' + ei] : null;
+  var sl = exState && exState.sets ? exState.sets[si] : null;
+  if (sl && !sl.done && sl.duration_seconds > 0) return sl.duration_seconds;
+  if (!isAdHocKey(di) && plan && plan.days && plan.days[di] && !(exState && exState.isExtra)) {
+    var member = _flatEiToPlanMember(plan.days[di], ei);
+    var ps = member && Array.isArray(member.sets) ? member.sets[si] : null;
+    if (ps && ps.duration_seconds > 0) return ps.duration_seconds;
+  }
+  return null;
+}
 
 function updateHoldDisplay() {
   var el = document.getElementById('holdTimerTime');
-  if (el) el.textContent = fmtElapsed(Date.now() - holdStartMs);
+  var secs = Math.floor((Date.now() - holdStartMs) / 1000);
+  var t = holdTarget;
+  if (el) el.textContent = formatDurationMSS(secs) + (t && t.targetSecs ? ' / ' + formatDurationMSS(t.targetSecs) : '');
+  // Target reached: chime + buzz once, pill turns green; keeps counting so a
+  // longer hold still logs its real time.
+  if (t && t.targetSecs && !t.chimed && secs >= t.targetSecs) {
+    t.chimed = true;
+    if (typeof restBeep === 'function') restBeep();
+    if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+    var pill = document.getElementById('holdTimer');
+    if (pill) pill.classList.add('reached');
+  }
 }
 
 function startHoldTimer(di, ei, si) {
   if (viewModeFor(di) !== 'editable') return;
+  // Idempotent for the same set: ▶ is handled on pointerdown AND click, so a
+  // single tap must not stop-and-restart the hold it just started.
+  if (holdTarget && holdInterval && holdTarget.di === di && holdTarget.ei === ei && holdTarget.si === si) return;
   stopHoldTimer(true);  // commit any prior running hold before starting a new one
-  holdTarget = { di: di, ei: ei, si: si };
+  holdTarget = { di: di, ei: ei, si: si, targetSecs: _holdTargetSecs(di, ei, si), chimed: false };
   holdStartMs = Date.now();
+  var pillEl = document.getElementById('holdTimer');
+  if (pillEl) pillEl.classList.remove('reached');
   var pill = document.getElementById('holdTimer');
   var lbl = document.getElementById('holdTimerLabel');
   if (lbl) {
@@ -10523,6 +10578,20 @@ document.getElementById('workoutContainer').addEventListener('click', function(e
     openExerciseHistory(histBtn.getAttribute('data-exercise-name'));
     return;
   }
+  // ±5s nudge on a logged timed set (v3.11.2).
+  var holdAdj = target.closest ? target.closest('[data-hold-adjust]') : null;
+  if (holdAdj) {
+    var aEi = parseInt(holdAdj.getAttribute('data-hold-ei'), 10);
+    var aSi = parseInt(holdAdj.getAttribute('data-hold-si'), 10);
+    var aSt = getOrInitToday(currentDay);
+    var aEx = aSt && aSt.exercises['ex_' + aEi];
+    var aSl = aEx && aEx.sets[aSi];
+    if (aSl) {
+      var next = Math.max(0, (aSl.duration_seconds || 0) + parseInt(holdAdj.getAttribute('data-hold-adjust'), 10));
+      logSet(currentDay, aEi, aSi, 'duration_seconds', formatDurationMSS(next));
+    }
+    return;
+  }
   // ▶ Start hold timer on a timed set row (v3.6.25).
   var holdBtn = target.closest ? target.closest('.hold-timer-start') : null;
   if (holdBtn) {
@@ -10760,13 +10829,33 @@ document.getElementById('workoutContainer').addEventListener('click', function(e
   }
 });
 
+// ▶ hold timer on pointerdown (v3.11.2). On a phone, tapping ▶ while the TIME
+// input is focused blurred it first → change → logSet → buildDay re-rendered
+// the row and the ▶ the tap was aimed at vanished before `click` fired, so
+// the timer "didn't work". preventDefault keeps focus put; the timer starts
+// on the press, THEN the keyboard is dismissed (the re-render is harmless now).
+document.getElementById('workoutContainer').addEventListener('pointerdown', function(e) {
+  var btn = e.target.closest ? e.target.closest('.hold-timer-start') : null;
+  if (!btn) return;
+  var diRaw = btn.getAttribute('data-hold-di');
+  if (diRaw === 'history') return;
+  e.preventDefault();
+  var di = isAdHocKey(diRaw) ? diRaw : parseInt(diRaw, 10);
+  var ei = parseInt(btn.getAttribute('data-hold-ei'), 10);
+  var si = parseInt(btn.getAttribute('data-hold-si'), 10);
+  if (isNaN(ei) || isNaN(si)) return;
+  startHoldTimer(di, ei, si);
+  var ae = document.activeElement;
+  if (ae && ae.classList && ae.classList.contains('set-input')) ae.blur();
+});
+
 // WORKOUT CONTAINER input changes
 document.getElementById('workoutContainer').addEventListener('change', function(e) {
   var t = e.target;
   if (t.disabled) return;
   if (t.classList.contains('set-input')) {
     logSet(currentDay, parseInt(t.getAttribute('data-ei')),
-      parseInt(t.getAttribute('data-si')), t.getAttribute('data-field'), t.value);
+      parseInt(t.getAttribute('data-si')), t.getAttribute('data-field'), holdInputValue(t));
   }
   // .sub-input was removed in v2.2.1 — substitution now uses the exercise
   // picker via .sub-picker-btn (click-handled, not change-handled). The

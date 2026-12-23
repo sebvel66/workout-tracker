@@ -1415,6 +1415,9 @@ body[data-view="log"] #logView { display: block; }
 .summary-bar { bottom: calc(60px + var(--safe-bottom, 0px)) !important; }
 .coach-fab { bottom: calc(140px + var(--safe-bottom, 0px)) !important; }
 .rest-timer { bottom: calc(150px + var(--safe-bottom, 0px)) !important; }
+/* Hold pill was still at the pre-tab-bar 88px and sat on top of the summary
+   bar (v3.11.2). Same lane as the rest pill — they're never up together. */
+.hold-timer { bottom: calc(150px + var(--safe-bottom, 0px)) !important; }
 
 /* Body view: phase header + chip blocks for current week + planned. */
 .body-view-header {
@@ -2882,6 +2885,16 @@ button.body-rw-pill { cursor: pointer; border: 0; background: transparent; font:
   gap: 10px;
 }
 .hold-timer.show { display: flex; }
+.hold-timer.reached { border-color: rgb(74, 222, 128); }
+.hold-timer.reached .hold-timer-time { color: rgb(74, 222, 128); }
+/* ±5s nudge on a logged timed set (v3.11.2). */
+.hold-adjust { display: flex; gap: 4px; margin-left: 4px; align-self: stretch; }
+.hold-adjust-btn {
+  background: transparent; border: 1px solid var(--border); color: var(--text2);
+  border-radius: 8px; font-family: 'JetBrains Mono', monospace; font-size: 12px;
+  padding: 0 8px; cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.hold-adjust-btn:active { background: var(--surface2); color: var(--text); }
 .hold-timer-label {
   font-family: 'Outfit', sans-serif; font-size: 12px; font-weight: 600;
   color: var(--text2); max-width: 120px;
@@ -2891,6 +2904,7 @@ button.body-rw-pill { cursor: pointer; border: 0; background: transparent; font:
   font-family: 'JetBrains Mono', monospace;
   font-size: 22px; font-weight: 700; color: var(--accent);
   min-width: 56px; text-align: center; letter-spacing: 0.5px;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
 }
 /* ▶ start button on a timed set row, sits where it reads naturally
  * after the TIME input. */
@@ -2905,6 +2919,8 @@ button.body-rw-pill { cursor: pointer; border: 0; background: transparent; font:
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   align-self: stretch;
+  touch-action: manipulation;
+  min-width: 36px;
 }
 
 .ex-history-session {

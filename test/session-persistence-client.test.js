@@ -239,5 +239,18 @@ await test('lists today\'s workouts from other plans with day + plan labels; ski
     [['C', 'D2 — Pull · Old Split'], ['D', 'Day 3 · another plan']]);
 });
 
+console.log('\ntimed holds: microwave time entry');
+await test('digits fill from the right: last two are seconds', async () => {
+  const { run } = await fresh({});
+  const cases = { '30': 30, '0030': 30, '5': 5, '130': 90, '90': 90, '200': 120, '1:30': 90, '0:45': 45, '': null, 'abc': null };
+  for (const [inp, want] of Object.entries(cases)) {
+    assert.strictEqual(run('parseHoldInput(' + JSON.stringify(inp) + ')'), want, JSON.stringify(inp));
+  }
+});
+await test('cardio entry unchanged: a bare number is still minutes', async () => {
+  const { run } = await fresh({});
+  assert.strictEqual(run('parseDurationMSS("20")'), 1200);
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) process.exit(1);
