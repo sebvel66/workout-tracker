@@ -5,15 +5,16 @@
 // checklist for new model releases is "edit both files + redeploy."
 
 // Current generation only (v3.12.0). Every row runs ADAPTIVE THINKING (on by
-// default, can't be disabled on Opus 5.5 / Sonnet 5.5 / Fable 5.2) and REJECTS
+// default, can't be disabled on Opus 5.6 / 5.5 / Sonnet 5.5 / Fable 5.2) and REJECTS
 // temperature/top_p/top_k — supportsTemperature:false omits the field.
 // forcedToolChoice:false = tool_choice {type:'any'|'tool'} returns a 400 on
-// that model (Fable 5.2 / Opus 5.5 / Sonnet 5.5); callers steer with a
+// that model (Fable 5.2 / Opus 5.6 / Opus 5.5 / Sonnet 5.5); callers steer with a
 // prompt instead. fallbacks:true = send the server-side refusal fallback.
 // Older models were retired here; MODEL_ALIASES upgrades saved ids.
 var AVAILABLE_MODELS = [
   { id: 'claude-fable-5-2',  label: 'Fable 5.2',  tier: 'frontier',     supportsTemperature: false, forcedToolChoice: false, fallbacks: true },
-  { id: 'claude-opus-5-5',   label: 'Opus 5.5',   tier: 'most capable', supportsTemperature: false, forcedToolChoice: false, fallbacks: true },
+  { id: 'claude-opus-5-6',   label: 'Opus 5.6',   tier: 'most capable', supportsTemperature: false, forcedToolChoice: false, fallbacks: true },
+  { id: 'claude-opus-5-5',   label: 'Opus 5.5',   tier: 'capable',      supportsTemperature: false, forcedToolChoice: false, fallbacks: true },
   { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5', tier: 'balanced',     supportsTemperature: false, forcedToolChoice: false, fallbacks: true },
   { id: 'claude-haiku-5-5',  label: 'Haiku 5.5',  tier: 'fast',         supportsTemperature: false, forcedToolChoice: true,  fallbacks: false },
 ];
