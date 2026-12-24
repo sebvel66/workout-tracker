@@ -4,18 +4,18 @@
 // physical files because the project has no build step; the operational
 // checklist for new model releases is "edit both files + redeploy."
 
-// The 5.5 generation runs ADAPTIVE THINKING (on by default) and REJECTS
-// temperature/top_p/top_k — so every 5-gen row carries supportsTemperature:false
-// (the modelSupportsTemperature gate then omits the temperature field). Older
-// rows kept for selection; Sonnet 4.6 / Haiku 4.5 still accept temperature.
+// Current generation only (v3.12.0). Every row runs ADAPTIVE THINKING (on by
+// default, can't be disabled on Opus 5.5 / Sonnet 5.5 / Fable 5.2) and REJECTS
+// temperature/top_p/top_k — supportsTemperature:false omits the field.
+// forcedToolChoice:false = tool_choice {type:'any'|'tool'} returns a 400 on
+// that model (Fable 5.2 / Opus 5.5 / Sonnet 5.5); callers steer with a
+// prompt instead. fallbacks:true = send the server-side refusal fallback.
+// Older models were retired here; MODEL_ALIASES upgrades saved ids.
 var AVAILABLE_MODELS = [
-  { id: 'claude-fable-5-1',          label: 'Fable 5.1',  tier: 'frontier',     supportsTemperature: false },
-  { id: 'claude-opus-5-5',           label: 'Opus 5.5',   tier: 'most capable', supportsTemperature: false },
-  { id: 'claude-sonnet-5-5',         label: 'Sonnet 5.5', tier: 'balanced',     supportsTemperature: false },
-  { id: 'claude-haiku-5-5',          label: 'Haiku 5.5',  tier: 'fast',         supportsTemperature: false },
-  { id: 'claude-opus-4-8',           label: 'Opus 4.8',   tier: 'legacy',       supportsTemperature: false },
-  { id: 'claude-sonnet-4-6',         label: 'Sonnet 4.6', tier: 'legacy' },
-  { id: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5',  tier: 'legacy' },
+  { id: 'claude-fable-5-2',  label: 'Fable 5.2',  tier: 'frontier',     supportsTemperature: false, forcedToolChoice: false, fallbacks: true },
+  { id: 'claude-opus-5-5',   label: 'Opus 5.5',   tier: 'most capable', supportsTemperature: false, forcedToolChoice: false, fallbacks: true },
+  { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5', tier: 'balanced',     supportsTemperature: false, forcedToolChoice: false, fallbacks: true },
+  { id: 'claude-haiku-5-5',  label: 'Haiku 5.5',  tier: 'fast',         supportsTemperature: false, forcedToolChoice: true,  fallbacks: false },
 ];
 
 var DEFAULT_MODELS = {
@@ -30,7 +30,15 @@ var DEFAULT_MODELS = {
 // so users with the old id saved in their coaching_profile land on the new
 // model rather than the generic default. Resolved before the allowlist check.
 var MODEL_ALIASES = {
-  'claude-opus-4-7': 'claude-opus-4-8',
+  'claude-opus-4-7':           'claude-opus-5-5',
+  'claude-opus-4-8':           'claude-opus-5-5',
+  'claude-opus-5':             'claude-opus-5-5',
+  'claude-sonnet-4-6':         'claude-sonnet-5-5',
+  'claude-sonnet-5':           'claude-sonnet-5-5',
+  'claude-haiku-4-5':          'claude-haiku-5-5',
+  'claude-haiku-4-5-20251001': 'claude-haiku-5-5',
+  'claude-fable-5':            'claude-fable-5-2',
+  'claude-fable-5-1':          'claude-fable-5-2',
 };
 
 function resolveModel(requestedId, bucket) {

@@ -8,18 +8,18 @@
 // deleting its row — users with that model selected fall back to the
 // bucket default automatically (resolveModel below).
 
-// The 5.5 generation runs ADAPTIVE THINKING (on by default) and REJECTS
-// temperature/top_p/top_k — so every 5-gen row carries supportsTemperature:false
-// (the modelSupportsTemperature gate then omits the temperature field). Older
-// rows kept for selection; Sonnet 4.6 / Haiku 4.5 still accept temperature.
+// Current generation only (v3.12.0). Every row runs ADAPTIVE THINKING (on by
+// default, can't be disabled on Opus 5.5 / Sonnet 5.5 / Fable 5.2) and REJECTS
+// temperature/top_p/top_k — supportsTemperature:false omits the field.
+// forcedToolChoice:false = tool_choice {type:'any'|'tool'} returns a 400 on
+// that model (Fable 5.2 / Opus 5.5 / Sonnet 5.5); callers steer with a
+// prompt instead. fallbacks:true = send the server-side refusal fallback.
+// Older models were retired here; MODEL_ALIASES upgrades saved ids.
 export const AVAILABLE_MODELS = [
-  { id: 'claude-fable-5-1',          label: 'Fable 5.1',  tier: 'frontier',     supportsTemperature: false },
-  { id: 'claude-opus-5-5',           label: 'Opus 5.5',   tier: 'most capable', supportsTemperature: false },
-  { id: 'claude-sonnet-5-5',         label: 'Sonnet 5.5', tier: 'balanced',     supportsTemperature: false },
-  { id: 'claude-haiku-5-5',          label: 'Haiku 5.5',  tier: 'fast',         supportsTemperature: false },
-  { id: 'claude-opus-4-8',           label: 'Opus 4.8',   tier: 'legacy',       supportsTemperature: false },
-  { id: 'claude-sonnet-4-6',         label: 'Sonnet 4.6', tier: 'legacy' },
-  { id: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5',  tier: 'legacy' },
+  { id: 'claude-fable-5-2',  label: 'Fable 5.2',  tier: 'frontier',     supportsTemperature: false, forcedToolChoice: false, fallbacks: true },
+  { id: 'claude-opus-5-5',   label: 'Opus 5.5',   tier: 'most capable', supportsTemperature: false, forcedToolChoice: false, fallbacks: true },
+  { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5', tier: 'balanced',     supportsTemperature: false, forcedToolChoice: false, fallbacks: true },
+  { id: 'claude-haiku-5-5',  label: 'Haiku 5.5',  tier: 'fast',         supportsTemperature: false, forcedToolChoice: true,  fallbacks: false },
 ];
 
 export const DEFAULT_MODELS = {
@@ -34,7 +34,15 @@ export const DEFAULT_MODELS = {
 // so users with the old id saved in their coaching_profile land on the new
 // model rather than the generic default. Resolved before the allowlist check.
 export const MODEL_ALIASES = {
-  'claude-opus-4-7': 'claude-opus-4-8',
+  'claude-opus-4-7':           'claude-opus-5-5',
+  'claude-opus-4-8':           'claude-opus-5-5',
+  'claude-opus-5':             'claude-opus-5-5',
+  'claude-sonnet-4-6':         'claude-sonnet-5-5',
+  'claude-sonnet-5':           'claude-sonnet-5-5',
+  'claude-haiku-4-5':          'claude-haiku-5-5',
+  'claude-haiku-4-5-20251001': 'claude-haiku-5-5',
+  'claude-fable-5':            'claude-fable-5-2',
+  'claude-fable-5-1':          'claude-fable-5-2',
 };
 
 // resolveModel: upgrade requestedId through MODEL_ALIASES, then return it if
@@ -58,4 +66,32 @@ export function resolveModel(requestedId, bucket) {
 export function modelSupportsTemperature(modelId) {
   const entry = AVAILABLE_MODELS.find(function(m) { return m.id === modelId; });
   return entry ? entry.supportsTemperature !== false : true;
+}
+
+function _modelEntry(modelId) {
+  return AVAILABLE_MODELS.find(function(m) { return m.id === modelId; }) || null;
+}
+
+// modelSupportsForcedToolChoice: false on models that 400 on tool_choice
+// {type:'any'} / {type:'tool'} (Fable 5.2, Opus 5.5, Sonnet 5.5). Unknown
+// ids default to false — sending auto is always safe.
+export function modelSupportsForcedToolChoice(modelId) {
+  const entry = _modelEntry(modelId);
+  return !!(entry && entry.forcedToolChoice);
+}
+
+// requestExtras: per-model additions to every Messages request. On models
+// with fallbacks:true, opts into the server-side refusal fallback: if the
+// model's safety classifier declines, the API re-runs the request on a
+// fallback model inside the same call instead of returning an empty
+// refusal. Returns { headers, body } to spread into the fetch.
+export function requestExtras(modelId) {
+  const entry = _modelEntry(modelId);
+  if (entry && entry.fallbacks) {
+    return {
+      headers: { 'anthropic-beta': 'server-side-fallback-2026-07-01' },
+      body: { fallbacks: 'default' },
+    };
+  }
+  return { headers: {}, body: {} };
 }

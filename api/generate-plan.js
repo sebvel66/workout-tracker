@@ -21,7 +21,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveModel, modelSupportsTemperature } from './_models.js';
+import { resolveModel, modelSupportsTemperature, requestExtras } from './_models.js';
 // Training-history fetch + formatting live in _history.js (v3.8.0) so the
 // coach-chat tool loop reuses the exact same per-week structure. The four
 // internal helpers (formatWorkoutVerbatim / formatWeekSummary / volumeForSet /
@@ -38,6 +38,12 @@ export const maxDuration = 60;  // Claude generation takes ~10-20s; Hobby plan c
 
 // ---- Config ----
 const MAX_TOKENS = 16000;
+// Effort (v3.12.0): every current model thinks by default, and thinking shares
+// max_tokens and the 55s abort. Plan / swap / refine are long, tightly-specified
+// JSON generations — 'low' keeps them inside the time budget. Analysis is the
+// reasoning-heavy flow and short, so it gets 'medium' (Opus 5.5's default).
+const PLAN_EFFORT = 'low';
+const ANALYZE_EFFORT = 'medium';
 const TEMPERATURE = 0.3;
 const DEFAULT_HISTORY_WEEKS = 4;
 const DEFAULT_ANALYZE_HISTORY_WEEKS = 6;  // v3.8.0: analyze + analyze_chat default to 6 weeks (plan stays 4)
@@ -224,12 +230,12 @@ export default async function handler(req, res) {
         headers: {
           'Content-Type': 'application/json',
           'x-api-key': ANTHROPIC_API_KEY,
-          'anthropic-version': '2023-06-01',
+          'anthropic-version': '2023-06-01', ...requestExtras(model).headers,
         },
         body: JSON.stringify({
           model: model,
           max_tokens: MAX_TOKENS,
-          ...(modelSupportsTemperature(model) ? { temperature: TEMPERATURE } : {}),
+          ...(modelSupportsTemperature(model) ? { temperature: TEMPERATURE } : {}), ...requestExtras(model).body, output_config: { effort: PLAN_EFFORT },
           // Breakpoint 1: the plan-mode system prompt (core + plan suffix).
           // Cached at the tools→system boundary. Invalidated only when
           // either the core or plan suffix file changes.
@@ -794,12 +800,12 @@ async function handleAnalyze(res, userId, rawInputs) {
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': ANTHROPIC_API_KEY,
-        'anthropic-version': '2023-06-01',
+        'anthropic-version': '2023-06-01', ...requestExtras(model).headers,
       },
       body: JSON.stringify({
         model: model,
         max_tokens: ANALYZE_MAX_TOKENS,
-        ...(modelSupportsTemperature(model) ? { temperature: TEMPERATURE } : {}),
+        ...(modelSupportsTemperature(model) ? { temperature: TEMPERATURE } : {}), ...requestExtras(model).body, output_config: { effort: ANALYZE_EFFORT },
         system: [{
           type: 'text',
           text: SYSTEM_PROMPT_ANALYZE,
@@ -919,12 +925,12 @@ async function handleAnalyzeChat(res, userId, rawInputs) {
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': ANTHROPIC_API_KEY,
-        'anthropic-version': '2023-06-01',
+        'anthropic-version': '2023-06-01', ...requestExtras(model).headers,
       },
       body: JSON.stringify({
         model: model,
         max_tokens: 2500,  // conversational follow-ups are short, but 5-gen analyze models run adaptive thinking that shares this budget (v3.8.1, up from 600)
-        ...(modelSupportsTemperature(model) ? { temperature: TEMPERATURE } : {}),
+        ...(modelSupportsTemperature(model) ? { temperature: TEMPERATURE } : {}), ...requestExtras(model).body, output_config: { effort: ANALYZE_EFFORT },
         system: [{
           type: 'text',
           text: SYSTEM_PROMPT_ANALYZE,
@@ -1245,12 +1251,12 @@ async function handleSwap(res, userId, rawInputs) {
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': ANTHROPIC_API_KEY,
-        'anthropic-version': '2023-06-01',
+        'anthropic-version': '2023-06-01', ...requestExtras(model).headers,
       },
       body: JSON.stringify({
         model: model,
         max_tokens: SWAP_MAX_TOKENS,
-        ...(modelSupportsTemperature(model) ? { temperature: TEMPERATURE } : {}),
+        ...(modelSupportsTemperature(model) ? { temperature: TEMPERATURE } : {}), ...requestExtras(model).body, output_config: { effort: PLAN_EFFORT },
         system: [{
           type: 'text',
           text: SWAP_SYSTEM_PROMPT,
@@ -1443,12 +1449,12 @@ async function handleRefine(res, userId, rawInputs) {
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': ANTHROPIC_API_KEY,
-        'anthropic-version': '2023-06-01',
+        'anthropic-version': '2023-06-01', ...requestExtras(model).headers,
       },
       body: JSON.stringify({
         model: model,
         max_tokens: REFINE_MAX_TOKENS,
-        ...(modelSupportsTemperature(model) ? { temperature: TEMPERATURE } : {}),
+        ...(modelSupportsTemperature(model) ? { temperature: TEMPERATURE } : {}), ...requestExtras(model).body, output_config: { effort: PLAN_EFFORT },
         system: [
           {
             type: 'text',

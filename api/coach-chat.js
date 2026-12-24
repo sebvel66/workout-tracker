@@ -17,7 +17,7 @@
 
 export const maxDuration = 60;  // Hobby ceiling; form_video's 45s abort must fire under this.
 
-import { resolveModel, modelSupportsTemperature } from './_models.js';
+import { resolveModel, modelSupportsTemperature, modelSupportsForcedToolChoice, requestExtras } from './_models.js';
 import { COACH_TOOLS, executeCoachTool } from './_coach-tools.js';
 const MAX_TOKENS = 2000;         // plain chat reply + form notes. Bumped from 500
                                  // (v3.8.1): the 5-gen coach models (Haiku 5.5)
@@ -28,6 +28,13 @@ const MAX_TOKENS = 2000;         // plain chat reply + form notes. Bumped from 5
 const TOOL_MAX_TOKENS = 4000;    // tool-using turns on the plan model
 const MAX_TOOL_ITERS = 6;        // hard cap on agentic tool rounds per turn
 const TEMPERATURE = 0.4;
+// Coach chat is latency-bound (25s client abort, 60s function cap) and every
+// current model thinks by default. 'low' keeps turns fast; it is still more
+// reasoning than the old Opus 4.8 coach, which ran with thinking off.
+const COACH_EFFORT = 'low';
+// Sent instead of a forced tool_choice on models that reject {type:'any'}
+// (Opus 5.5 / Sonnet 5.5 / Fable 5.2), as a mid-conversation system message.
+const CONFIRM_NUDGE = 'The client has just confirmed the pending change. Call the matching write tool now to carry it out, then reply with a short summary. Do not reply with text only.';
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
@@ -308,11 +315,16 @@ export default async function handler(req, res) {
           'Content-Type': 'application/json',
           'x-api-key': ANTHROPIC_API_KEY,
           'anthropic-version': '2023-06-01',
+          ...requestExtras(model).headers,
         },
         body: JSON.stringify({
           model: model,
           max_tokens: MAX_TOKENS,
           ...(modelSupportsTemperature(model) ? { temperature: TEMPERATURE } : {}),
+          ...requestExtras(model).body,
+          output_config: { effort: COACH_EFFORT },
+          // Basic web search on purpose: the dynamic-filtering variant
+          // (web_search_20260318) measured ~6s vs ~1.4s here for one video URL.
           ...(formVideoMode ? { tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }] } : {}),
           system: [{
             type: 'text',
@@ -411,10 +423,20 @@ async function runCoachToolLoop(res, { userId, messages, coachModel, planModel, 
   const actions = [];
 
   const callClaude = async (model, msgs, withTools, maxTokens, toolChoice) => {
+    // A forced tool call ({type:'any'}) 400s on Opus 5.5 / Sonnet 5.5 /
+    // Fable 5.2. There, leave tool_choice on auto and append a one-off
+    // system message telling the model to call the tool. Not persisted
+    // into convo, so the cached history prefix is untouched.
+    if (toolChoice && toolChoice.type === 'any' && !modelSupportsForcedToolChoice(model)) {
+      toolChoice = undefined;
+      msgs = msgs.concat([{ role: 'system', content: CONFIRM_NUDGE }]);
+    }
     const payload = {
       model: model,
       max_tokens: maxTokens,
       ...(modelSupportsTemperature(model) ? { temperature: TEMPERATURE } : {}),
+      ...requestExtras(model).body,
+      output_config: { effort: COACH_EFFORT },
       system: [{
         type: 'text',
         text: COACH_SYSTEM_PROMPT,
@@ -433,6 +455,7 @@ async function runCoachToolLoop(res, { userId, messages, coachModel, planModel, 
         'Content-Type': 'application/json',
         'x-api-key': ANTHROPIC_API_KEY,
         'anthropic-version': '2023-06-01',
+        ...requestExtras(model).headers,
       },
       body: JSON.stringify(payload),
       signal: abort.signal,
@@ -462,7 +485,8 @@ async function runCoachToolLoop(res, { userId, messages, coachModel, planModel, 
     // end_turn), take the fast-path return below, and the approved write is
     // never executed (the confirm gate only applies inside the tool loop).
     const first = await callClaude(coachModel, messages, true, MAX_TOKENS, confirm ? { type: 'any' } : undefined);
-    if (first.stop_reason !== 'tool_use') {
+    const confirmUnmet = confirm && !modelSupportsForcedToolChoice(coachModel);
+    if (first.stop_reason !== 'tool_use' && !confirmUnmet) {
       clearTimeout(killer);
       const text = textOf(first);
       if (!text) return jsonError(res, 422, 'No text in coach response', { raw: first });
@@ -486,7 +510,12 @@ async function runCoachToolLoop(res, { userId, messages, coachModel, planModel, 
       // makes "tap Confirm → write happens" deterministic instead of depending
       // on the model choosing to re-call the tool after a text "yes".
       const forceTool = confirm && actions.length === 0 ? { type: 'any' } : undefined;
-      const resp = await callClaude(planModel, convo, true, TOOL_MAX_TOKENS, forceTool);
+      let resp = await callClaude(planModel, convo, true, TOOL_MAX_TOKENS, forceTool);
+      if (forceTool && resp.stop_reason !== 'tool_use' && !modelSupportsForcedToolChoice(planModel)) {
+        // The nudge is a request, not a guarantee: ask once more.
+        console.warn('[coach-chat] confirm turn answered without a tool call; retrying once');
+        resp = await callClaude(planModel, convo, true, TOOL_MAX_TOKENS, forceTool);
+      }
       lastUsage = resp.usage || lastUsage;
       if (resp.stop_reason !== 'tool_use') { finalText = textOf(resp); break; }
 
@@ -510,7 +539,7 @@ async function runCoachToolLoop(res, { userId, messages, coachModel, planModel, 
       // Time guard: near budget → force a final no-tool answer now.
       if (Date.now() - T_START > SOFT_MS) {
         console.warn('[coach-chat] soft budget reached, wrapping up after iter', iter);
-        const wrap = await callClaude(planModel, convo, false, WRAP_MAX_TOKENS);
+        const wrap = await callClaude(planModel, convo, true, WRAP_MAX_TOKENS, { type: 'none' });
         lastUsage = wrap.usage || lastUsage;
         finalText = textOf(wrap);
         break;
@@ -519,7 +548,7 @@ async function runCoachToolLoop(res, { userId, messages, coachModel, planModel, 
 
     if (!finalText) {
       // Hit the iteration cap still wanting tools — force a final answer.
-      const wrap = await callClaude(planModel, convo, false, WRAP_MAX_TOKENS);
+      const wrap = await callClaude(planModel, convo, true, WRAP_MAX_TOKENS, { type: 'none' });
       lastUsage = wrap.usage || lastUsage;
       finalText = textOf(wrap);
     }
